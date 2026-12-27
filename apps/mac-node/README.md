@@ -8,4 +8,4 @@ Temporary Apple Silicon menu bar target for macOS 15+, using the fork's OpenClaw
 4. Use Node access to disconnect or reconnect. Quit closes the connection. Relaunch starts off.
 5. Forget pairing removes the local association; ask the administrator to remove the paired device on the Gateway as well.
 
-Build and test using the dedicated ClawLink workflow. This branch isolates that workflow from upstream CI. App state is separate from the official client. No automatic updates.
+The ClawLink workflow runs tests on an Intel Mac, then cross-compiles and verifies the Apple Silicon executable. This does not test launch or pairing on the destination Mac. App state is separate from the official client. No automatic updates.

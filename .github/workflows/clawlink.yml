@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   mac:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -24,16 +24,19 @@ jobs:
           ln -s "$RUNNER_TEMP/codegen/node_modules" node_modules
           mkdir -p node_modules/@openclaw
           ln -s "$PWD/packages/normalization-core" node_modules/@openclaw/normalization-core
-      - name: Build and test
+      - name: Test on host and build for Apple Silicon
         working-directory: apps/mac-node
-        run: swift test -c release
+        run: |
+          swift test -c release
+          swift build -c release --arch arm64 --product ClawLink
+          echo "ARM_BIN=$(swift build -c release --arch arm64 --show-bin-path)" >> "$GITHUB_ENV"
       - name: Package
         run: |
           app=ClawLink.app/Contents
           mkdir -p "$app/MacOS" "$app/Resources"
-          cp apps/mac-node/.build/release/ClawLink "$app/MacOS/"
+          cp "$ARM_BIN/ClawLink" "$app/MacOS/"
           cp LICENSE "$app/Resources/"
-          find -L apps/mac-node/.build/release -maxdepth 1 -name '*.bundle' -exec cp -R '{}' "$app/Resources/" \;
+          find -L "$ARM_BIN" -maxdepth 1 -name '*.bundle' -exec cp -R '{}' "$app/Resources/" \;
           plutil -create xml1 "$app/Info.plist"
           for kv in CFBundleExecutable:ClawLink CFBundleIdentifier:local.clawlink.mac CFBundleName:ClawLink CFBundlePackageType:APPL CFBundleVersion:1 CFBundleShortVersionString:1.0 LSMinimumSystemVersion:15.0; do
             plutil -insert "${kv%%:*}" -string "${kv#*:}" "$app/Info.plist"
@@ -41,7 +44,7 @@ jobs:
           plutil -insert LSUIElement -bool true "$app/Info.plist"
           codesign --force --sign - ClawLink.app
           codesign --verify --deep --strict ClawLink.app
-          lipo -verify_arch arm64 "$app/MacOS/ClawLink"
+          lipo "$app/MacOS/ClawLink" -verify_arch arm64
           ditto -c -k --keepParent ClawLink.app ClawLink.zip
           shasum -a 256 ClawLink.zip
       - uses: actions/upload-artifact@v4
