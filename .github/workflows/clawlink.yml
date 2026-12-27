@@ -1,5 +1,6 @@
 name: ClawLink Mac
 on:
+  workflow_dispatch:
   push:
     branches: [clawlink]
 permissions:

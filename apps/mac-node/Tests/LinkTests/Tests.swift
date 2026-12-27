@@ -4,7 +4,8 @@ import OpenClawKit
 
 final class LinkTests: XCTestCase {
     func testOrigin() throws {
-        let link = try XCTUnwrap(Invitation.parse("https://mac.example.ts.net:8443/j/abc-123"))
+        let link = try XCTUnwrap(Invitation.parse("https://mac.example.ts.net:8443/j/abcdefghijklmnopqrstuv"))
+        XCTAssertNil(Invitation.parse("https://mac.example.ts.net/j/test"))
         XCTAssertNil(Invitation.parse("http://mac.example.ts.net/j/test"))
         XCTAssertNil(Invitation.parse("https://mac.example.ts.net.evil.test/j/test"))
         for host in ["mac.example.ts.net:8443", "another.example.ts.net:8443", "mac.example.ts.net"] {

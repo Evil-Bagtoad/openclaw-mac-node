@@ -9,7 +9,7 @@ struct Invitation: Decodable {
         guard let link = URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines)),
               link.scheme == "https", link.host?.hasSuffix(".ts.net") == true,
               link.user == nil, link.password == nil, link.query == nil, link.fragment == nil,
-              link.path.range(of: "^/j/[A-Za-z0-9_-]+$", options: .regularExpression) != nil else { return nil }
+              link.path.range(of: "^/j/[A-Za-z0-9_-]{22}$", options: .regularExpression) != nil else { return nil }
         return link
     }
 
