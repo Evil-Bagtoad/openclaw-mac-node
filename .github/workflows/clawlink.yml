@@ -24,12 +24,23 @@ jobs:
           ln -s "$RUNNER_TEMP/codegen/node_modules" node_modules
           mkdir -p node_modules/@openclaw
           ln -s "$PWD/packages/normalization-core" node_modules/@openclaw/normalization-core
-      - name: Test on host and build for Apple Silicon
+      - name: Run Swift regression tests
         working-directory: apps/mac-node
+        shell: bash
         run: |
-          swift test -c release
-          swift build -c release --arch arm64 --product ClawLink
+          swift test -c release 2>&1 | tee "$RUNNER_TEMP/clawlink-swift.log"
+      - name: Build for Apple Silicon
+        working-directory: apps/mac-node
+        shell: bash
+        run: |
+          swift build -c release --arch arm64 --product ClawLink 2>&1 | tee "$RUNNER_TEMP/clawlink-swift.log"
           echo "ARM_BIN=$(swift build -c release --arch arm64 --show-bin-path)" >> "$GITHUB_ENV"
+      - name: Annotate Swift failures
+        if: failure()
+        run: |
+          if [[ -f "$RUNNER_TEMP/clawlink-swift.log" ]]; then
+            awk '/error:|Test Case .* failed/ && ++n <= 12 {gsub(/%/, "%25"); print "::error title=Swift::" substr($0, 1, 500)}' "$RUNNER_TEMP/clawlink-swift.log"
+          fi
       - name: Package
         run: |
           app=ClawLink.app/Contents
