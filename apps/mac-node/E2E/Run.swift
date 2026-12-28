@@ -10,8 +10,8 @@ import OpenClawKit
 // CI replaces the app entry point in a disposable copy, never in the shipped binary.
 @main struct Run {
     @MainActor static func main() async throws {
-        guard let path = ProcessInfo.processInfo.environment["CLAWLINK_E2E"] else { throw URLError(.badURL) }
-        let root = URL(fileURLWithPath: path, isDirectory: true)
+        guard let rootPath = ProcessInfo.processInfo.environment["CLAWLINK_E2E"] else { throw URLError(.badURL) }
+        let root = URL(fileURLWithPath: rootPath, isDirectory: true)
         let port = try String(contentsOf: root.appending(path: "port"), encoding: .utf8)
         guard let number = UInt16(port), let url = URL(string: "ws://127.0.0.1:\(number)"),
               let store = UserDefaults(suiteName: UUID().uuidString),

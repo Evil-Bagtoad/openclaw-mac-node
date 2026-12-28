@@ -166,7 +166,7 @@ final class LinkTests: XCTestCase {
             resume.finish()
             let result = await task.value
             XCTAssertEqual(spy.count, pauseAt, change)
-            XCTAssertEqual(gate.events.first?.outcome, .cancelled)
+            XCTAssertEqual(gate.events.first?.outcome, change == "final" ? .withheld : .cancelled)
             XCTAssertFalse(result.ok, change); XCTAssertNil(result.payloadJSON, change)
             if change == "reenable" {
                 let fresh = await gate.invoke(request)
@@ -370,7 +370,29 @@ final class LinkTests: XCTestCase {
             XCTAssertEqual(result.ok, expected, line: line)
             if !expected { XCTAssertNil(result.payloadJSON, line: line) }
         }
-        for action in Capability.allCases { try await verify(action, [:], false) }
+        let denied = TestActions()
+        let defaults = PermissionGate(log: log, store: store, prompt: prompt, native: denied)
+        defaults.bind(try XCTUnwrap(URL(string: "wss://test.ts.net"))); defaults.connection(true)
+        try defaults.addFolder(log.file.deletingLastPathComponent())
+        let selected = try XCTUnwrap(defaults.folders.keys.first)
+        for action in Capability.allCases {
+            var fields = [String: String]()
+            switch action {
+            case .read, .write, .delete:
+                fields = ["folder": selected, "name": "sample.txt"]
+                if action == .write { fields["text"] = "sample" }
+            case .terminal: fields = ["command": "/usr/bin/uptime"]
+            case .input: fields = ["key": "up"]
+            case .notify: fields = ["title": "Test", "body": "Sample"]
+            default: break
+            }
+            let params = String(decoding: try JSONEncoder().encode(fields), as: UTF8.self)
+            let request = BridgeInvokeRequest(id: "default", command: action.rawValue, paramsJSON: params)
+            XCTAssertNotNil(LocalAction(request))
+            let response = await defaults.invoke(request)
+            XCTAssertFalse(response.ok); XCTAssertNil(response.payloadJSON)
+            XCTAssertEqual(denied.calls, 0); XCTAssertEqual(prompt.calls, 0)
+        }
         gate.allowTemporarily(Scope(action: .info), minutes: nil)
         try await verify(.info, [:], true)
         gate.connection(false); gate.connection(true)

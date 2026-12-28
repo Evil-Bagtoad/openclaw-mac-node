@@ -69,12 +69,12 @@ struct ClawLinkApp: App {
     }
 
     func forget() {
-        stop()
+        UserDefaults.standard.removeObject(forKey: "endpoint")
         gate.forget()
+        stop()
         if prepared, let url = endpoint, let id = DeviceIdentityStore.loadOrCreatePersisted(profile: .node) {
             DeviceAuthStore.clearToken(deviceId: id.deviceId, role: "node", gatewayID: url.absoluteString, profile: .node)
         }
-        UserDefaults.standard.removeObject(forKey: "endpoint")
         endpoint = nil; input = ""
         status = "Off. Remove the old device on the Gateway too."
     }

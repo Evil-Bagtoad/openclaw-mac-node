@@ -137,10 +137,10 @@ extension LookupPrompt {
     }
 
     func configure(_ scope: Scope, _ value: Mode) {
-        if activeScope == scope { interrupt() }
         timers.removeValue(forKey: scope)?.cancel(); temporaryRules[scope] = nil
         rules[scope] = value == .always && scope.action.requiresConfirmation ? .ask : value
         save()
+        if activeScope == scope { interrupt() }
     }
 
     func allowTemporarily(_ scope: Scope, minutes: Int?) {
@@ -263,7 +263,7 @@ extension LookupPrompt {
         let ticket = LookupPermit(until: cutoff, now: now)
         permit = ticket
         let resolved = await Lookup.resolve(names, permit: ticket, probe: probe, afterProbe: afterProbe)
-        guard valid(), now() < cutoff else { return reply(outcome: .cancelled) }
+        guard valid(), now() < cutoff else { return reply(outcome: resolved == nil ? .cancelled : .withheld) }
         guard let payload = resolved else { return reply(outcome: .failed) }
         if extend { temporary(minutes: 15, names: Set(names)) }
         return reply(payload)
