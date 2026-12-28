@@ -48,10 +48,15 @@ final class SelectedFolder: Sendable {
     }
     deinit { close(fd) }
 
-    @concurrent func perform(_ request: LocalAction, permit: FilePermit, beforeStep: @Sendable () -> Void = {}) async throws -> String {
+    @concurrent func perform(_ request: LocalAction, permit: FilePermit, beforeStep: @Sendable () -> Void = {},
+                             afterStep: @Sendable () -> Void = {}) async throws -> String {
         func step<T>(_ operation: () throws -> T) throws -> T {
             beforeStep()
-            return try permit.run(operation)
+            return try permit.run {
+                let value = try operation()
+                afterStep()
+                return value
+            }
         }
         guard request.scope.folder == path, let name = request.fields["name"] else { throw POSIXError(.EINVAL) }
         var saved = stat(), current = stat()

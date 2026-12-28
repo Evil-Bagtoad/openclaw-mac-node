@@ -29,10 +29,12 @@ enum ActionCompletion: Error { case withheld }
 @MainActor final class NativeActions: ActionBackend {
     private let now: @Sendable () -> ContinuousClock.Instant
     private let beforeFileStep: @Sendable () -> Void
+    private let afterFileStep: @Sendable () -> Void
     private var filePermit: FilePermit?
     private let didLaunch: @MainActor (Process) -> Void
     init(now: @escaping @Sendable () -> ContinuousClock.Instant, beforeFileStep: @escaping @Sendable () -> Void = {},
-         didLaunch: @escaping @MainActor (Process) -> Void = { _ in }) {
+         afterFileStep: @escaping @Sendable () -> Void = {}, didLaunch: @escaping @MainActor (Process) -> Void = { _ in }) {
+        self.afterFileStep = afterFileStep
         self.didLaunch = didLaunch
         self.now = now; self.beforeFileStep = beforeFileStep
     }
@@ -81,7 +83,7 @@ enum ActionCompletion: Error { case withheld }
             let permit = FilePermit(until: deadline, now: now)
             filePermit = permit
             defer { if filePermit === permit { filePermit = nil } }
-            return try await folder.perform(action, permit: permit, beforeStep: beforeFileStep)
+            return try await folder.perform(action, permit: permit, beforeStep: beforeFileStep, afterStep: afterFileStep)
         case .terminal:
             let process = Process(), pipe = Pipe()
             if let command = action.invocation {

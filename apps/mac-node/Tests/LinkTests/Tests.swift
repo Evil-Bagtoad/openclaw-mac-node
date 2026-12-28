@@ -555,6 +555,61 @@ final class LinkTests: XCTestCase {
         }
     }
 
+    @MainActor func testRevocationInsideFinalFileStep() async throws {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        let log = try makeLog()
+        let directory = log.file.deletingLastPathComponent().appending(path: "Admitted")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let file = directory.appending(path: "sample.txt")
+        for capability in [Capability.read, .write, .delete] {
+            try "original".write(to: file, atomically: true, encoding: .utf8)
+            let spy = Probes(), prompt = FakePrompt()
+            let (started, signal) = AsyncStream<Void>.makeStream()
+            let release = DispatchSemaphore(value: 0)
+            let backend = NativeActions(now: { .now }, afterFileStep: {
+                _ = spy.hit()
+                if spy.count == 5 {
+                    signal.finish()
+                    if release.wait(timeout: .now() + 5) == .timedOut { XCTFail("File drain blocked the menu") }
+                }
+            })
+            let gate = PermissionGate(log: log, store: store, prompt: prompt, native: backend)
+            gate.bind(try XCTUnwrap(URL(string: "wss://test.ts.net")), fresh: true)
+            gate.connection(true); try gate.addFolder(directory)
+            let path = try XCTUnwrap(gate.folders.keys.first)
+            let scope = Scope(action: capability, folder: path)
+            gate.configure(scope, .ask); prompt.answer = .once
+            var fields = ["folder": path, "name": "sample.txt"]
+            if capability == .write { fields["text"] = "replacement" }
+            let params = String(decoding: try JSONEncoder().encode(fields), as: UTF8.self)
+            let work = Task {
+                defer { signal.finish() }
+                return await gate.invoke(.init(id: "old", command: capability.rawValue, paramsJSON: params))
+            }
+            for await _ in started {}
+            gate.configure(scope, .never); gate.configure(scope, .ask)
+            XCTAssertNotNil(gate.drainingRevision)
+            gate.select(.always)
+            let lookup = BridgeInvokeRequest(id: "next", command: "system.which", paramsJSON: #"{"bins":["ls"]}"#)
+            let busy = await gate.invoke(lookup)
+            XCTAssertFalse(busy.ok)
+            release.signal()
+            let result = await work.value
+            XCTAssertFalse(result.ok); XCTAssertNil(result.payloadJSON)
+            XCTAssertEqual(gate.events.first?.outcome, .withheld)
+            XCTAssertNil(gate.drainingRevision); XCTAssertEqual(spy.count, 5)
+            if capability == .delete {
+                XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+            } else {
+                XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), capability == .write ? "replacement" : "original")
+            }
+            let recovered = await gate.invoke(lookup)
+            XCTAssertTrue(recovered.ok)
+        }
+    }
+
     @MainActor func testPendingAuthenticationAndLookupGrant() async throws {
         let suite = UUID().uuidString
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))
