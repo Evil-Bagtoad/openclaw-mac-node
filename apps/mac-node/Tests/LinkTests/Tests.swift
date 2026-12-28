@@ -495,6 +495,47 @@ final class LinkTests: XCTestCase {
         }
     }
 
+    @MainActor func testExactCommandRules() async throws {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        let backend = TestActions(), prompt = FakePrompt()
+        let gate = PermissionGate(log: try makeLog(), store: store, prompt: prompt, native: backend)
+        let url = try XCTUnwrap(URL(string: "wss://test.ts.net"))
+        let uptime = Scope(action: .terminal, command: "/usr/bin/uptime")
+        let machine = Scope(action: .terminal, command: "/usr/bin/uname -m")
+        func check(_ command: String, _ allowed: Bool, line: UInt = #line) async throws {
+            let data = try JSONEncoder().encode(["command": command])
+            let calls = backend.calls
+            let result = await gate.invoke(.init(id: UUID().uuidString, command: Capability.terminal.rawValue,
+                                                 paramsJSON: String(decoding: data, as: UTF8.self)))
+            XCTAssertEqual(result.ok, allowed, line: line)
+            XCTAssertEqual(backend.calls, calls + (allowed ? 1 : 0), line: line)
+            if !allowed { XCTAssertNil(result.payloadJSON, line: line) }
+        }
+        gate.bind(url); gate.connection(true); gate.select(.always)
+        try await check("/usr/bin/uptime", false)
+        gate.configure(uptime, .always); gate.configure(machine, .ask)
+        gate.bind(url); gate.connection(true); gate.select(.never)
+        try await check("/usr/bin/uptime", true)
+        for other in ["/usr/bin/sw_vers", "/usr/bin/uptime -p", "uptime", "/usr/bin/uname", "/usr/bin/uname -a"] {
+            try await check(other, false)
+        }
+        XCTAssertEqual(prompt.calls, 0)
+        prompt.answer = .once
+        prompt.during = { gate.configure(uptime, .never) }
+        try await check("/usr/bin/uname -m", true)
+        prompt.during = { gate.configure(machine, .never) }
+        try await check("/usr/bin/uname -m", false)
+        XCTAssertEqual(prompt.calls, 2)
+        gate.allowTemporarily(uptime, minutes: nil)
+        try await check("/usr/bin/uptime", true)
+        gate.connection(false); gate.connection(true)
+        try await check("/usr/bin/uptime", false)
+        gate.configure(machine, .always); gate.revokeAll(); gate.bind(url); gate.connection(true)
+        try await check("/usr/bin/uname -m", false)
+    }
+
     @MainActor func testFeatureIsolation() async throws {
         let suite = UUID().uuidString
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -536,7 +577,7 @@ final class LinkTests: XCTestCase {
         try await verify(.info, [:], true)
         gate.connection(false); gate.connection(true)
         try await verify(.info, [:], false)
-        gate.configure(Scope(action: .terminal), .ask)
+        gate.configure(Scope(action: .terminal, command: "/usr/bin/uname -m"), .ask)
         try await verify(.terminal, ["command": "/bin/sh"], false)
         XCTAssertEqual(prompt.calls, 0)
         prompt.answer = .once

@@ -70,9 +70,14 @@ extension LookupPrompt {
             pairing = id; mode = saved; blocked = Set(names)
             if let savedRules = data["capabilities"] as? [String: String] {
                 for (name, value) in savedRules {
-                    guard let action = Capability(rawValue: name), !action.isFile,
+                    guard let action = Capability(rawValue: name), !action.isFile, action != .terminal,
                           let setting = Mode(rawValue: value), setting != .always || !action.requiresConfirmation else { continue }
                     rules[Scope(action: action)] = setting
+                }
+            }
+            if let commands = data["commands"] as? [String: String] {
+                for (command, value) in commands where LocalAction.commands.contains(command) {
+                    rules[Scope(action: .terminal, command: command)] = Mode(rawValue: value) ?? .never
                 }
             }
         } else {
@@ -84,8 +89,13 @@ extension LookupPrompt {
 
     private func save() {
         var savedRules = [String: String]()
-        for (scope, value) in rules where !scope.action.isFile { savedRules[scope.action.rawValue] = value.rawValue }
-        store.set(["origin": origin, "pairing": pairing, "mode": mode.rawValue, "capabilities": savedRules,
+        var commands = [String: String]()
+        for (scope, value) in rules where !scope.action.isFile {
+            if scope.action == .terminal {
+                if let command = scope.command { commands[command] = value.rawValue }
+            } else { savedRules[scope.action.rawValue] = value.rawValue }
+        }
+        store.set(["origin": origin, "pairing": pairing, "mode": mode.rawValue, "capabilities": savedRules, "commands": commands,
                    "blocked": blocked.sorted()] as [String: Any], forKey: key)
     }
 
@@ -147,13 +157,13 @@ extension LookupPrompt {
     func configure(_ scope: Scope, _ value: Mode) {
         if activeScope == scope { native.beginRevocation() }
         timers.removeValue(forKey: scope)?.cancel(); temporaryRules[scope] = nil
-        rules[scope] = value == .always && scope.action.requiresConfirmation ? .ask : value
+        rules[scope] = value == .always && scope.requiresConfirmation ? .ask : value
         save()
         if activeScope == scope { interrupt() }
     }
 
     func allowTemporarily(_ scope: Scope, minutes: Int?) {
-        guard online, !scope.action.requiresConfirmation else { return }
+        guard online, !scope.requiresConfirmation else { return }
         configure(scope, .never)
         let end = minutes.map { now().advanced(by: .seconds($0 * 60)) }
         temporaryRules[scope] = Grant(names: nil, end: end)
@@ -240,7 +250,7 @@ extension LookupPrompt {
                 let answer = await prompt.ask(origin, [action.description], until: approvalEnd, action: scope.action)
                 guard answer == .once, valid(), now() < approvalEnd else { return reply() }
             } else {
-                guard !scope.action.requiresConfirmation, rule == .always || temporary != nil else { return reply() }
+                guard !scope.requiresConfirmation, rule == .always || temporary != nil else { return reply() }
             }
             guard valid(), now() < cutoff else { return reply() }
             do {

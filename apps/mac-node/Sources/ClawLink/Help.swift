@@ -103,14 +103,13 @@ private struct GuideTopic {
             .init("timer", "4m 05s remaining", "Access ends in four minutes and five seconds."),
             .init("stop.circle", "Revoke", "End this permission now and keep the others.")
         ], result: "When temporary access ends, System information returns to Never."),
-        .init(goal: "Find an installed program or block a lookup", steps: [
-            "Set Executable lookup to Ask every time. Review the requested program names. Allow once shares the locations ClawLink finds. These names for 15 min remembers just the listed names.",
-            "For broader access, choose Allow all unblocked names temporarily and pick a duration. This sets After temporary access to Never. The 15-minute choice in the prompt sets it to Ask every time.",
-            "Choose End temporary access to return to the setting shown. Changing that setting ends temporary access immediately.",
-            "To keep a program private, open Blocked names, type its exact name and choose Block. A match declines the whole request. Use Unblock to remove an entry. Editing the list ends temporary lookup access."
+        .init(goal: "Find an installed program", steps: [
+            "Under Commands, set which to Ask every time. Review the requested program names. Allow once shares the locations ClawLink finds. These names for 15 min remembers just the listed names.",
+            "Choose a duration from the which menu to allow lookups for all eligible names. Revoke ends that timer and returns to Never. A grant for selected names returns to Ask every time.",
+            "If Saved which exclusions appears, ClawLink kept your old lookup restrictions. A match declines the whole request. Unblock removes an entry and ends temporary lookup access."
         ], examples: [
-            .init("terminal", "git", "Enter the program name. Git and git match the same block.")
-        ], result: "ClawLink checks the block list even with Always allow. It looks in /opt/homebrew/bin, /usr/local/bin, /usr/bin and /bin."),
+            .init("terminal", "which git", "Share the location of the git program.")
+        ], result: "Running a command requires its own rule."),
         .init(goal: "Share a text file or approve a change", steps: [
             "Under Folders, choose Add folder… and select a folder just for sharing, such as Documents/Shared. Put small plain text files directly inside it. Select nested folders separately.",
             "Choose a visible subfolder in Documents. Use English letters, digits, spaces and _ + . - in file names. Start with a letter or digit for a simple name like notes.txt.",
@@ -134,18 +133,22 @@ private struct GuideTopic {
             "To share clipboard text, copy up to 64 KiB of text and set Read clipboard to Ask every time. Check what you last copied before approving.",
             "Choose Allow once for the request you expect."
         ], examples: [], result: "Each approval covers one click, one arrow key or the current clipboard text."),
-        .init(goal: "Run a Mac check or receive a notification", steps: [
-            "For Terminal commands, choose Ask every time. ClawLink offers the three commands below. Check the command and choose Allow once to share its output.",
-            "For Notifications, use the shield to set up alerts. Choose Ask every time to review the title and message, a temporary option for a short session, or Always allow for future alerts."
+        .init(goal: "Choose which commands can run", steps: [
+            "Open Commands and find the exact command below. Each starts at Never. Choose Ask every time to review each request and Allow once to share one result.",
+            "For repeated checks, choose a duration, Until disconnect or Always allow. To stop one command, choose Never or click Revoke beside its timer."
         ], examples: [
             .init("terminal", "/usr/bin/sw_vers", "Share your macOS version and build."),
             .init("terminal", "/usr/bin/uptime", "Share running time, user count and system load."),
             .init("terminal", "/usr/bin/uname -m", "Share the processor architecture, such as arm64.")
-        ], result: "The server receives the command output or macOS handles the alert."),
+        ], result: "Each rule covers the exact program and arguments shown. All other commands are denied."),
+        .init(goal: "Receive a notification", steps: [
+            "Under Mac permissions, use the shield beside Notifications to set up alerts.",
+            "Choose Ask every time to review the title and message, a temporary option for a short session, or Always allow for future alerts."
+        ], examples: [], result: "macOS delivers approved alerts using your notification settings."),
         .init(goal: "Stop access or remove the pairing", steps: [
             "For one action, choose Never or use Revoke on its timer. For a pause, switch Node access off. This disconnects ClawLink and ends temporary grants. Turn it on again to reuse saved settings.",
-            "To reset access, click Revoke all permissions. ClawLink sets the actions to Never, clears selected folders and keeps the pairing and blocked names.",
-            "To unlink this Mac, choose Forget pairing. This clears saved rules and blocked names and brings back the join field. Ask your administrator to remove the device on the server too. Use a fresh link to pair again."
+            "To reset access, click Revoke all permissions. ClawLink sets the actions to Never, clears selected folders and keeps the pairing and saved exclusions.",
+            "To unlink this Mac, choose Forget pairing. This clears saved rules and brings back the join field. Ask your administrator to remove the device on the server too. Use a fresh link to pair again."
         ], examples: [
             .init("link.circle", "Off", "ClawLink starts off. The outline also appears while connecting or disconnected."),
             .init("power", "Quit", "Close ClawLink and end the app session.")
@@ -156,7 +159,7 @@ private struct GuideTopic {
         ], examples: [], result: "History survives quitting and forgetting a pairing. After deletion, the next decision starts a fresh log."),
         .init(goal: "Get connected again or fix a denied request", steps: [
             "Check Tailscale, then turn Node access off and back on. For a pairing error, ask for a fresh link and confirm the server address.",
-            "Check Activity, the action setting and any blocked names. For a shielded action, review ClawLink in System Settings under Privacy & Security or Notifications.",
+            "Check Activity and the rule for the exact command or action. For a shielded action, review ClawLink in System Settings under Privacy & Security or Notifications.",
             "Ask your administrator to check device and action approvals on the server. Retry one request and respond promptly.",
             "For storage or log errors, check free disk space and folder permissions, then reopen ClawLink. For an export error, try saving to Documents."
         ], examples: [], result: "Look for Connected and a new decision in Activity.")
@@ -176,7 +179,7 @@ private struct GlossaryEntry {
         .init("Allowed: completed, result withheld", "The action finished, but ClawLink kept the result on this Mac. Check any file changes before trying again."),
         .init("Allowed: failed", "The action ran into an error. Check the message in ClawLink before retrying."),
         .init("Always allow", "ClawLink remembers this choice for the pairing, including after you quit."),
-        .init("Blocked names (1)", "The number counts entries in your block list. Unblocked names are the other program names."),
+        .init("Arguments", "Extra instructions after a program name. For example, -m tells uname to report the processor architecture."),
         .init("Denied", "ClawLink declined the request. Reasons include your choice, a rule, a timeout, a busy app or invalid details."),
         .init("Executable", "A program such as git. Its path is the location of the program on your Mac."),
         .init("Front application", "The app currently receiving your keystrokes."),

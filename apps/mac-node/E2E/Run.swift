@@ -54,7 +54,7 @@ import OpenClawKit
             gate.configure(Scope(action: action, folder: path), action == .read ? .always : .ask)
         }
         gate.configure(Scope(action: .info), .always)
-        gate.configure(Scope(action: .terminal), .ask)
+        gate.configure(Scope(action: .terminal, command: "/usr/bin/uname -m"), .ask)
         let session = GatewayNodeSession()
         let options = GatewayConnectOptions(role: "node", scopes: [], scopesAreExplicit: true,
             caps: ["system"], commands: ["system.which"] + Capability.allCases.map(\.rawValue), permissions: [:], clientId: "openclaw-macos",

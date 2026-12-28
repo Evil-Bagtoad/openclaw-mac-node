@@ -62,40 +62,45 @@ func remainingTime(_ duration: Duration) -> String {
 
 struct PermissionView: View {
     @ObservedObject var gate: PermissionGate
-    @State private var name = ""
     var body: some View {
-        Picker(gate.grant == nil ? "Executable lookup" : "After temporary access", selection: Binding(get: { gate.mode }, set: { gate.select($0) })) {
-            ForEach(PermissionGate.Mode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        Text("Commands").bold()
+        HStack {
+            Text("which").monospaced(); Spacer()
+            if let grant = gate.grant {
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    Text(grant.end.map { remainingTime(ContinuousClock.now.duration(to: $0)) } ?? "Session")
+                        .font(.caption).monospacedDigit()
+                }
+                Button("Revoke") { gate.select(gate.mode) }
+            } else {
+                Menu(gate.mode.rawValue) {
+                    ForEach(PermissionGate.Mode.allCases, id: \.self) { mode in
+                        Button(mode.rawValue) { gate.select(mode) }
+                    }
+                    ForEach([5, 30, 60], id: \.self) { n in
+                        Button("\(n) minutes") { gate.temporary(minutes: n) }.disabled(!gate.online)
+                    }
+                    Button("Until disconnect") { gate.temporary(minutes: nil) }.disabled(!gate.online)
+                }.frame(width: 150)
+            }
         }
-        if let grant = gate.grant {
-            Text(grant.names == nil ? "Allowing all unblocked names" : "Allowing selected names").bold()
-            TimelineView(.periodic(from: .now, by: 1)) { _ in
-                Text(grant.end.map { remainingTime(ContinuousClock.now.duration(to: $0)) } ?? "Until disconnect")
-                    .monospacedDigit()
-            }
-            if let names = grant.names {
-                ScrollView { Text(verbatim: names.sorted().joined(separator: ", ")) }.frame(maxHeight: 58)
-            }
-            Button("End temporary access") { gate.select(gate.mode) }
+        if let names = gate.grant?.names {
+            Text(verbatim: "which: " + names.sorted().joined(separator: ", ")).font(.caption)
         }
-        Menu("Allow all unblocked names temporarily") {
-            ForEach([5, 30, 60], id: \.self) { n in Button("\(n) minutes") { gate.temporary(minutes: n) } }
-            Button("Until disconnect") { gate.temporary(minutes: nil) }
-        }.disabled(!gate.online)
-        DisclosureGroup("Blocked names (\(gate.blocked.count))") {
-            HStack {
-                TextField("Executable name", text: $name)
-                Button("Block") { gate.setBlocked(name, true); name = "" }.disabled(!Lookup.valid(name))
-            }
-            ScrollView {
+        if !gate.blocked.isEmpty {
+            DisclosureGroup("Saved which exclusions") {
                 ForEach(gate.blocked.sorted(), id: \.self) { item in
                     HStack { Text(verbatim: item); Spacer(); Button("Unblock") { gate.setBlocked(item, false) } }
                 }
-            }.frame(maxHeight: 88)
+            }
+        }
+        ForEach(LocalAction.commands, id: \.self) { command in
+            ScopeRow(gate: gate, scope: Scope(action: .terminal, command: command))
         }
         Divider()
+        Text("Mac permissions").bold()
         if let error = gate.actionError { Text(error).foregroundStyle(.red).font(.caption) }
-        ForEach(Capability.allCases.filter { !$0.isFile }, id: \.self) { action in
+        ForEach(Capability.allCases.filter { !$0.isFile && $0 != .terminal }, id: \.self) { action in
             ScopeRow(gate: gate, scope: Scope(action: action))
         }
         Divider()
@@ -124,7 +129,10 @@ struct ScopeRow: View {
     let scope: Scope
     var body: some View {
         HStack {
-            Text(scope.action.title); Spacer()
+            if let command = scope.command {
+                Text(verbatim: command).font(.caption.monospaced()).textSelection(.enabled)
+            } else { Text(scope.action.title) }
+            Spacer()
             if [.camera, .microphone, .screen, .notify, .input].contains(scope.action) {
                 Button {
                     Task {
@@ -153,7 +161,7 @@ struct ScopeRow: View {
                 Menu((gate.rules[scope] ?? .never).rawValue) {
                     Button("Never") { gate.configure(scope, .never) }
                     Button("Ask every time") { gate.configure(scope, .ask) }
-                    if !scope.action.requiresConfirmation {
+                    if !scope.requiresConfirmation {
                         Button(scope.action.isFile ? "Allow while open" : "Always allow") { gate.configure(scope, .always) }
                         ForEach([5, 30, 60], id: \.self) { n in
                             Button("\(n) minutes") { gate.allowTemporarily(scope, minutes: n) }.disabled(!gate.online)

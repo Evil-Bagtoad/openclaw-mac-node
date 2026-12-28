@@ -37,6 +37,12 @@ enum Capability: String, CaseIterable, Codable, Sendable {
 struct Scope: Hashable, Codable, Sendable {
     let action: Capability
     var folder: String? = nil
+    var command: String? = nil
+
+    var requiresConfirmation: Bool {
+        if action == .terminal { return !LocalAction.commands.contains(command ?? "") }
+        return action.requiresConfirmation
+    }
 }
 
 struct LocalAction {
@@ -51,7 +57,7 @@ struct LocalAction {
               let fields = try? JSONDecoder().decode([String: String].self, from: Data(raw.utf8)),
               fields.values.allSatisfy({ !$0.contains("\0") }) else { return nil }
         self.fields = fields
-        scope = Scope(action: action, folder: fields["folder"])
+        scope = Scope(action: action, folder: fields["folder"], command: fields["command"])
         let keys = Set(fields.keys)
         switch action {
         case .info, .screen, .clipboard, .camera, .microphone:

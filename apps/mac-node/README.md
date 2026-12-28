@@ -14,11 +14,11 @@ Click the circled question mark in the top right to open a local guide, even bef
 
 ## Local permissions
 
-After pairing, choose Executable lookup. New and upgraded installations default to Never. The node still advertises `system.which`; the Mac decides every request locally. Rules apply to the paired gateway, not an individual chat user. They cannot change macOS privacy settings or control other running nodes.
+After pairing, open Commands. Each command has an independent Never, Ask every time, temporary or Always allow rule. The `which` row controls `system.which` path queries only. Rules apply to the paired gateway, not an individual chat user. Mac permissions and folders remain separate.
 
 - Ask every time displays the gateway and names. Deny, allow once, or allow just those names for 15 minutes. Unanswered requests time out in under 15 seconds. Concurrent requests are denied.
 - Always allow persists for this pairing. A temporary menu grant replaces the saved setting with Never and allows all unblocked names for 5, 30 or 60 minutes or until disconnected. Disconnect ends every temporary grant. A new grant replaces the previous one.
-- Blocked names are case insensitive and deny the entire batch. This filters requested names, not executable aliases. Editing the list ends temporary access.
+- Saved which exclusions from older versions are case insensitive and deny the entire lookup batch. Removing an exclusion ends temporary lookup access.
 - Revoke all sets Never without unpairing. Each filesystem check shares a lock with revocation. A check already running can finish before revocation takes effect. After that, no new checks may start under the old permission, even after re-enabling. Changes dismiss pending approvals and suppress unfinished results. Results already handed to OpenClawKit may still arrive. Node access off disconnects while retaining saved preferences. Forget pairing clears them.
 
 ## Capability controls
@@ -29,7 +29,7 @@ Each action starts at Never. The Gateway checks its command policy and the node'
 
 - System information (`clawlink.system.info`) shares macOS version and processor count. Notifications (`system.notify`) accept a title and body. Choose Ask, a timed grant, until disconnect, or Always.
 - Add folder selects a directory for this app session. Choose read, write and delete separately. `clawlink.file.read`, `.write` and `.delete` take an exact folder path and direct child name. Read supports UTF-8 text up to 64 KiB. Write creates or replaces the file with `text`. Delete permanently removes the selected file. Write and delete require local approval for each request.
-- `clawlink.terminal.fixed` requires individual approval of `/usr/bin/uptime`, `/usr/bin/sw_vers` or `/usr/bin/uname -m` in `command`.
+- `clawlink.terminal.fixed` matches the entire `command` against `/usr/bin/uptime`, `/usr/bin/sw_vers` or `/usr/bin/uname -m`. Each exact invocation starts at Never, including on upgrade from the old shared terminal setting. Extra arguments and other commands are rejected. Choosing a timer replaces that command's saved rule with Never.
 - Use the shield beside a capability to request the corresponding macOS permission locally. Each screen snapshot (`clawlink.screen.snapshot`), camera photo (`clawlink.camera.snap`), three-second microphone clip (`clawlink.microphone.clip`) and clipboard text read (`clawlink.clipboard.read`) requires a fresh confirmation. Mouse and keyboard (`clawlink.input`) separately accepts a single click at main-display `x`, `y` or a single arrow `key` after confirmation. All parameters are strings. Use `{}` for actions without parameters.
 - Clicks must be inside the main display with `y` greater than 40. Microphone prompts close 3.25 seconds before the action deadline to leave time to record.
 - Review the full destination and contents before approving changes. Revoking stops further access; completed actions persist.
