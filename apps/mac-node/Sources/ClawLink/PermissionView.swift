@@ -17,6 +17,10 @@ import AppKit
     }
 
     func ask(_ origin: String, _ names: [String], until deadline: ContinuousClock.Instant) async -> Answer {
+        await ask(origin, names, until: deadline, action: nil)
+    }
+
+    func ask(_ origin: String, _ names: [String], until deadline: ContinuousClock.Instant, action: Capability?) async -> Answer {
         guard pending == nil else { return .deny }
         let id = UUID()
         return await withTaskCancellationHandler {
@@ -24,16 +28,16 @@ import AppKit
                 token = id; pending = continuation
                 let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 410, height: 280),
                                     styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
-                panel.title = "ClawLink - executable lookup"
+                panel.title = "ClawLink - " + (action?.title ?? "Executable lookup")
                 panel.level = .floating; panel.hidesOnDeactivate = false
                 panel.contentView = NSHostingView(rootView: VStack(alignment: .leading, spacing: 12) {
                     Text(verbatim: origin).font(.headline)
-                    Text("Share installed paths for these names?")
+                    Text(action?.title ?? "Share installed paths for these names?")
                     ScrollView { Text(verbatim: names.joined(separator: "\n")).font(.body.monospaced()) }
                     HStack {
                         Button("Deny") { [weak self] in self?.finish(id, .deny) }.keyboardShortcut(.cancelAction)
                         Button("Allow once") { [weak self] in self?.finish(id, .once) }
-                        Button("These names for 15 min") { [weak self] in self?.finish(id, .quarterHour) }
+                        if action == nil { Button("These names for 15 min") { [weak self] in self?.finish(id, .quarterHour) } }
                     }
                 }.padding().frame(width: 410, height: 280))
                 window = panel; panel.center(); panel.orderFrontRegardless()
@@ -81,7 +85,57 @@ struct PermissionView: View {
                 }
             }.frame(maxHeight: 88)
         }
-        Button("Revoke all permissions", role: .destructive) { gate.select(.never) }
+        Divider()
+        if let error = gate.actionError { Text(error).foregroundStyle(.red).font(.caption) }
+        ForEach(Capability.allCases.filter { !$0.isFile }, id: \.self) { action in
+            ScopeRow(gate: gate, scope: Scope(action: action))
+        }
+        Divider()
+        HStack {
+            Text("Folders").bold(); Spacer()
+            Button("Add folder…") {
+                let panel = NSOpenPanel()
+                panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.allowsMultipleSelection = false
+                if panel.runModal() == .OK, let url = panel.url {
+                    do { try gate.addFolder(url) } catch { gate.actionError = error.localizedDescription }
+                }
+            }
+        }
+        Text("Choose folders for this app session.").font(.caption)
+        ForEach(gate.folders.keys.sorted(), id: \.self) { path in
+            HStack { Text(verbatim: path).font(.caption); Spacer(); Button("Remove") { gate.removeFolder(path) } }
+            ForEach(Capability.allCases.filter(\.isFile), id: \.self) { action in
+                ScopeRow(gate: gate, scope: Scope(action: action, folder: path))
+            }
+        }
+    }
+}
+
+struct ScopeRow: View {
+    @ObservedObject var gate: PermissionGate
+    let scope: Scope
+    var body: some View {
+        HStack {
+            Text(scope.action.title); Spacer()
+            if let grant = gate.temporaryRules[scope] {
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    Text(grant.end.map { "\(max(0, ContinuousClock.now.duration(to: $0).components.seconds))s" } ?? "Session")
+                }
+                Button("Revoke") { gate.configure(scope, .never) }
+            } else {
+                Menu((gate.rules[scope] ?? .never).rawValue) {
+                    Button("Never") { gate.configure(scope, .never) }
+                    Button("Ask every time") { gate.configure(scope, .ask) }
+                    if !scope.action.requiresConfirmation {
+                        Button(scope.action.isFile ? "Allow while open" : "Always allow") { gate.configure(scope, .always) }
+                        ForEach([5, 30, 60], id: \.self) { n in
+                            Button("\(n) minutes") { gate.allowTemporarily(scope, minutes: n) }.disabled(!gate.online)
+                        }
+                        Button("Until disconnect") { gate.allowTemporarily(scope, minutes: nil) }.disabled(!gate.online)
+                    }
+                }.frame(width: 150)
+            }
+        }.padding(.vertical, 3)
     }
 }
 
@@ -97,7 +151,7 @@ struct ActivityView: View {
                 ForEach(gate.events) { event in
                     HStack {
                         Text(event.time, format: .dateTime.month().day().hour().minute()); Spacer()
-                        Text(event.allowed ? "Allowed" : "Denied"); Text(event.count == 1 ? "1 name" : "\(event.count) names")
+                        Text(event.action); Text(event.allowed ? "Allowed" : "Denied")
                     }
                 }
             }.frame(maxHeight: 88)

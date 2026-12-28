@@ -22,7 +22,10 @@ struct ClawLinkApp: App {
                         if value { model.start(nil) } else { model.stop() }
                     })).toggleStyle(.switch)
                 }
-                if model.endpoint != nil { PermissionView(gate: model.gate) }
+                if model.endpoint != nil {
+                    ScrollView { PermissionView(gate: model.gate) }.frame(height: 300)
+                    Button("Revoke all permissions", role: .destructive) { model.gate.revokeAll() }
+                }
                 ActivityView(gate: model.gate)
                 HStack {
                     if model.endpoint != nil { Button("Forget pairing") { model.forget() } }
@@ -111,7 +114,8 @@ struct ClawLinkApp: App {
                 try Task.checkCancellation()
                 if link != nil { gate.bind(url, fresh: true) }
                 let options = GatewayConnectOptions(role: "node", scopes: [], scopesAreExplicit: true,
-                    caps: ["system"], commands: ["system.which"], permissions: [:], clientId: "openclaw-macos",
+                    caps: ["system", "camera", "screen", "clawlink"],
+                    commands: ["system.which"] + Capability.allCases.map(\.rawValue), permissions: [:], clientId: "openclaw-macos",
                     clientMode: "node", clientDisplayName: "ClawLink Mac", deviceIdentityProfile: .node,
                     allowStoredDeviceAuth: bootstrap == nil, deviceAuthGatewayID: url.absoluteString)
                 try await session.connect(url: url, bootstrapToken: bootstrap, connectOptions: options, sessionBox: nil,
@@ -120,7 +124,8 @@ struct ClawLinkApp: App {
                     onInvoke: { [weak self] req in
                         guard let self else { return .init(id: req.id, ok: false) }
                         return await self.invoke(req, epoch: epoch)
-                    }, onInvokeCancel: { [weak self] id in await self?.cancel(id, epoch: epoch) })
+                    }, onInvokeCancel: { [weak self] id in await self?.cancel(id, epoch: epoch) },
+                    onRouteInvalidated: { [weak self] in await self?.update(epoch, connected: false) })
                 guard generation == epoch else { await session.disconnect(); return }
                 endpoint = url; UserDefaults.standard.set(url, forKey: "endpoint")
             } catch {

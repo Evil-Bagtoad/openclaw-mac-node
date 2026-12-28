@@ -25,7 +25,7 @@ private final class Probes: Sendable {
 }
 
 final class LinkTests: XCTestCase {
-    private func testLog() throws -> AccessLog {
+    private func makeLog() throws -> AccessLog {
         let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         addTeardownBlock { try FileManager.default.removeItem(at: folder) }
@@ -33,7 +33,7 @@ final class LinkTests: XCTestCase {
     }
 
     @MainActor func testFullHistoryAndPreview() async throws {
-        let log = try testLog()
+        let log = try makeLog()
         let suite = UUID().uuidString
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { store.removePersistentDomain(forName: suite) }
@@ -87,7 +87,7 @@ final class LinkTests: XCTestCase {
         let url = try XCTUnwrap(URL(string: "wss://test.ts.net"))
         let request = BridgeInvokeRequest(id: "1", command: "system.which", paramsJSON: #"{"bins":["ls","git"]}"#)
         let spy = Probes()
-        let gate = PermissionGate(log: try testLog(), store: store, now: { spy.clock.withLock { $0 } }, probe: { _ in spy.hit() })
+        let gate = PermissionGate(log: try makeLog(), store: store, now: { spy.clock.withLock { $0 } }, probe: { _ in spy.hit() })
         gate.bind(url); gate.connection(true)
         func check(_ expected: Bool, line: UInt = #line) async {
             let before = spy.count
@@ -119,7 +119,7 @@ final class LinkTests: XCTestCase {
             let spy = Probes()
             let (started, signal) = AsyncStream<Void>.makeStream()
             let (release, resume) = AsyncStream<Void>.makeStream()
-            let gate = PermissionGate(log: try testLog(), store: store, now: { spy.clock.withLock { $0 } }, afterProbe: {
+            let gate = PermissionGate(log: try makeLog(), store: store, now: { spy.clock.withLock { $0 } }, afterProbe: {
                 if spy.count == 1 { signal.finish(); for await _ in release {} }
             }, probe: { _ in spy.hit() })
             gate.bind(url, fresh: true); gate.connection(true); gate.select(.always)
@@ -158,7 +158,7 @@ final class LinkTests: XCTestCase {
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { store.removePersistentDomain(forName: suite) }
         let spy = Probes(), prompt = FakePrompt()
-        let gate = PermissionGate(log: try testLog(), store: store, prompt: prompt, probe: { _ in spy.hit() })
+        let gate = PermissionGate(log: try makeLog(), store: store, prompt: prompt, probe: { _ in spy.hit() })
         gate.bind(try XCTUnwrap(URL(string: "wss://test.ts.net")))
         let request = BridgeInvokeRequest(id: "1", command: "system.which", paramsJSON: #"{"bins":["ls"]}"#)
         let other = BridgeInvokeRequest(id: "2", command: "system.which", paramsJSON: #"{"bins":["git"]}"#)
@@ -186,5 +186,62 @@ final class LinkTests: XCTestCase {
         XCTAssertTrue(repeatLookup.ok); XCTAssertEqual(prompt.calls, 5)
         let unrelated = await gate.invoke(other)
         XCTAssertFalse(unrelated.ok); XCTAssertEqual(prompt.calls, 6); XCTAssertEqual(spy.count, 3)
+    }
+
+    @MainActor func testFeatureIsolation() async throws {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        let prompt = FakePrompt(), log = try makeLog()
+        let gate = PermissionGate(log: log, store: store, prompt: prompt)
+        gate.bind(try XCTUnwrap(URL(string: "wss://test.ts.net")))
+        gate.connection(true)
+        func verify(_ action: Capability, _ fields: [String: String], _ expected: Bool, line: UInt = #line) async throws {
+            let params = String(decoding: try JSONEncoder().encode(fields), as: UTF8.self)
+            let result = await gate.invoke(.init(id: UUID().uuidString, command: action.rawValue, paramsJSON: params))
+            XCTAssertEqual(result.ok, expected, line: line)
+            if !expected { XCTAssertNil(result.payloadJSON, line: line) }
+        }
+        for action in Capability.allCases { try await verify(action, [:], false) }
+        gate.allowTemporarily(Scope(action: .info), minutes: nil)
+        try await verify(.info, [:], true)
+        gate.connection(false); gate.connection(true)
+        try await verify(.info, [:], false)
+        gate.configure(Scope(action: .terminal), .ask)
+        try await verify(.terminal, ["command": "/bin/sh"], false)
+        XCTAssertEqual(prompt.calls, 0)
+        prompt.answer = .once
+        try await verify(.terminal, ["command": "/usr/bin/uname -m"], true)
+        for action in [Capability.camera, .microphone, .screen, .clipboard, .input, .notify] {
+            let scope = Scope(action: action)
+            gate.configure(scope, .ask)
+            let before = prompt.calls
+            prompt.during = { gate.configure(scope, .never) }
+            let fields = action == .input ? ["key": "up"] : (action == .notify ? ["title": "Hello", "body": "World"] : [:])
+            try await verify(action, fields, false)
+            XCTAssertEqual(prompt.calls, before + 1)
+        }
+        let directory = log.file.deletingLastPathComponent().appending(path: "Selected")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        try gate.addFolder(directory)
+        let path = try XCTUnwrap(gate.folders.keys.first)
+        let file = directory.appending(path: "sample.txt")
+        let params = ["folder": path, "name": "sample.txt"]
+        gate.configure(Scope(action: .write, folder: path), .ask)
+        try await verify(.write, ["folder": path, "name": "sample.txt", "text": "example"], true)
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "example")
+        try await verify(.read, params, false)
+        gate.configure(Scope(action: .read, folder: path), .always)
+        try await verify(.read, params, true)
+        try await verify(.read, ["folder": path, "name": "../access.txt"], false)
+        try FileManager.default.createSymbolicLink(at: directory.appending(path: "alias"), withDestinationURL: log.file)
+        try await verify(.read, ["folder": path, "name": "alias"], false)
+        try await verify(.delete, params, false)
+        gate.configure(Scope(action: .delete, folder: path), .ask)
+        try await verify(.delete, params, true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        gate.revokeAll()
+        XCTAssertTrue(gate.folders.isEmpty); XCTAssertTrue(gate.rules.isEmpty)
+        try await verify(.terminal, ["command": "/usr/bin/uname -m"], false)
     }
 }

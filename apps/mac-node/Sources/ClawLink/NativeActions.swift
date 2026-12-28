@@ -1,0 +1,149 @@
+import AppKit
+import AVFoundation
+import OpenClawKit
+import ScreenCaptureKit
+import UserNotifications
+
+private final class PhotoReceiver: NSObject, AVCapturePhotoCaptureDelegate {
+    let stream: AsyncStream<Data>.Continuation
+    init(_ stream: AsyncStream<Data>.Continuation) { self.stream = stream }
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        if error == nil, let data = photo.fileDataRepresentation() { stream.yield(data) }
+        stream.finish()
+    }
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor settings: AVCaptureResolvedPhotoSettings, error: Error?) {
+        if error != nil { stream.finish() }
+    }
+}
+
+@MainActor final class NativeActions {
+    private var generation = 0
+    private var cleanup: (() -> Void)?
+
+    func stop() {
+        generation += 1
+        cleanup?(); cleanup = nil
+    }
+
+    private func encode(_ fields: [String: String]) throws -> String {
+        String(decoding: try JSONEncoder().encode(fields), as: UTF8.self)
+    }
+
+    private func image(_ image: CGImage) throws -> String {
+        guard let data = NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.7]),
+              data.count < 700000 else { throw POSIXError(.EFBIG) }
+        return try encode(["format": "jpg", "base64": data.base64EncodedString()])
+    }
+
+    func perform(_ action: LocalAction, folder: SelectedFolder?, deadline: ContinuousClock.Instant) async throws -> String {
+        let stamp = generation
+        func check() throws {
+            guard stamp == generation, ContinuousClock.now < deadline, !Task.isCancelled else { throw CancellationError() }
+        }
+        let timeout = Task { [weak self] in
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            if self?.generation == stamp { self?.stop() }
+        }
+        defer { timeout.cancel(); if generation == stamp { stop() } }
+        try check()
+        switch action.scope.action {
+        case .info:
+            let system = ProcessInfo.processInfo
+            return try encode(["macOS": system.operatingSystemVersionString, "processors": String(system.processorCount)])
+        case .read, .write, .delete:
+            guard let folder else { throw POSIXError(.EPERM) }
+            return try folder.perform(action)
+        case .terminal:
+            guard let command = action.fields["command"], LocalAction.commands.contains(command) else { throw POSIXError(.EINVAL) }
+            let words = command.components(separatedBy: " ")
+            let process = Process(), pipe = Pipe()
+            process.executableURL = URL(fileURLWithPath: words[0]); process.arguments = Array(words.dropFirst())
+            process.environment = ["LANG": "C"]; process.standardInput = FileHandle.nullDevice
+            process.standardOutput = pipe; process.standardError = FileHandle.nullDevice
+            try process.run()
+            cleanup = { if process.isRunning { process.terminate() } }
+            while process.isRunning { try await Task.sleep(for: .milliseconds(25)); try check() }
+            try check()
+            guard process.terminationStatus == 0 else { throw POSIXError(.EIO) }
+            let bytes = try pipe.fileHandleForReading.readToEnd() ?? Data()
+            return try encode(["stdout": String(decoding: bytes, as: UTF8.self)])
+        case .clipboard:
+            guard let text = NSPasteboard.general.string(forType: .string), text.utf8.count <= 65536 else { throw POSIXError(.EINVAL) }
+            return try encode(["text": text])
+        case .notify:
+            let center = UNUserNotificationCenter.current()
+            guard try await center.requestAuthorization(options: [.alert]) else { throw POSIXError(.EPERM) }
+            try check()
+            let content = UNMutableNotificationContent()
+            content.title = "ClawLink: " + (action.fields["title"] ?? "")
+            content.body = action.fields["body"] ?? ""
+            try await center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+            return "{}"
+        case .screen:
+            guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else { throw POSIXError(.EPERM) }
+            try check()
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            try check()
+            guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) else { throw POSIXError(.ENODEV) }
+            let filter = SCContentFilter(display: display, excludingWindows: [])
+            let config = SCStreamConfiguration()
+            config.width = min(1280, display.width); config.height = config.width * display.height / max(1, display.width)
+            let snapshot = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            try check(); return try image(snapshot)
+        case .input:
+            guard AXIsProcessTrusted(), NSWorkspace.shared.frontmostApplication?.processIdentifier != ProcessInfo.processInfo.processIdentifier else { throw POSIXError(.EPERM) }
+            if let key = action.fields["key"], let code = LocalAction.keys[key] {
+                guard let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
+                      let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) else { throw POSIXError(.EIO) }
+                down.flags = []; up.flags = []
+                down.post(tap: .cghidEventTap); up.post(tap: .cghidEventTap)
+            } else {
+                guard let x = Int(action.fields["x"] ?? ""), let y = Int(action.fields["y"] ?? "") else { throw POSIXError(.EINVAL) }
+                let point = CGPoint(x: x, y: y)
+                guard CGDisplayBounds(CGMainDisplayID()).contains(point), y > 40,
+                      let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left),
+                      let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left) else { throw POSIXError(.EINVAL) }
+                down.flags = []; up.flags = []
+                down.post(tap: .cghidEventTap); up.post(tap: .cghidEventTap)
+            }
+            return "{}"
+        case .microphone:
+            guard await AVCaptureDevice.requestAccess(for: .audio) else { throw POSIXError(.EPERM) }
+            try check()
+            guard ContinuousClock.now + .seconds(3) < deadline else { throw URLError(.timedOut) }
+            let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString + ".m4a")
+            let recorder = try AVAudioRecorder(url: url, settings: [AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVSampleRateKey: 22050, AVNumberOfChannelsKey: 1])
+            cleanup = { recorder.stop(); recorder.deleteRecording() }
+            guard recorder.record(forDuration: 3) else { throw POSIXError(.EIO) }
+            try await Task.sleep(for: .seconds(3)); try check(); recorder.stop()
+            let data = try Data(contentsOf: url)
+            guard !data.isEmpty else { throw POSIXError(.EIO) }
+            return try encode(["format": "m4a", "base64": data.base64EncodedString()])
+        case .camera:
+            guard await AVCaptureDevice.requestAccess(for: .video) else { throw POSIXError(.EPERM) }
+            try check()
+            let camera = try CameraCapturePipelineSupport.preparePhotoSession(preferFrontCamera: true, deviceId: nil,
+                pickCamera: { _, _ in
+                    guard let device = AVCaptureDevice.default(for: .video) else { throw POSIXError(.ENODEV) }
+                    return device
+                }, mapSetupError: { _ in POSIXError(.EIO) })
+            let (photos, sender) = AsyncStream<Data>.makeStream()
+            let receiver = PhotoReceiver(sender)
+            cleanup = { sender.finish(); camera.session.stopRunning() }
+            camera.session.startRunning()
+            try await CameraCapturePipelineSupport.warmUpCaptureSession()
+            try check()
+            camera.output.capturePhoto(with: CameraCapturePipelineSupport.makePhotoSettings(output: camera.output), delegate: receiver)
+            defer { withExtendedLifetime(receiver) {} }
+            for await data in photos {
+                try check()
+                guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                      let photo = CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceThumbnailMaxPixelSize: 1024] as CFDictionary) else { throw POSIXError(.EIO) }
+                return try image(photo)
+            }
+            throw POSIXError(.EIO)
+        }
+    }
+}

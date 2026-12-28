@@ -3,8 +3,15 @@ import Foundation
 import OpenClawKit
 
 @MainActor protocol LookupPrompt {
+    func ask(_ origin: String, _ names: [String], until deadline: ContinuousClock.Instant, action: Capability?) async -> PermissionGate.Answer
     func ask(_ origin: String, _ names: [String], until deadline: ContinuousClock.Instant) async -> PermissionGate.Answer
     func dismiss()
+}
+
+extension LookupPrompt {
+    func ask(_ origin: String, _ names: [String], until deadline: ContinuousClock.Instant, action: Capability?) async -> PermissionGate.Answer {
+        await ask(origin, names, until: deadline)
+    }
 }
 
 @MainActor final class PermissionGate: ObservableObject {
@@ -20,6 +27,12 @@ import OpenClawKit
     @Published private(set) var online = false
     @Published private(set) var events = [AccessLog.Event]()
     @Published private(set) var logError: String?
+    @Published private(set) var rules = [Scope: Mode]()
+    @Published private(set) var temporaryRules = [Scope: Grant]()
+    @Published private(set) var folders = [String: SelectedFolder]()
+    @Published var actionError: String?
+    private let native = NativeActions()
+    private var timers = [Scope: Task<Void, Never>]()
     let log: AccessLog
     private let store: UserDefaults
     private let now: @Sendable () -> ContinuousClock.Instant
@@ -45,6 +58,7 @@ import OpenClawKit
 
     func bind(_ url: URL, fresh: Bool = false) {
         connection(false)
+        rules = [:]; folders = [:]
         origin = url.absoluteString
         if !fresh, let data = store.dictionary(forKey: key), data["origin"] as? String == origin,
            let id = store.string(forKey: key + ".id"), UUID(uuidString: id) != nil,
@@ -52,6 +66,13 @@ import OpenClawKit
            let saved = Mode(rawValue: raw), let names = data["blocked"] as? [String],
            names.allSatisfy(Lookup.valid) {
             pairing = id; mode = saved; blocked = Set(names)
+            if let savedRules = data["capabilities"] as? [String: String] {
+                for (name, value) in savedRules {
+                    guard let action = Capability(rawValue: name), !action.isFile,
+                          let setting = Mode(rawValue: value), setting != .always || !action.requiresConfirmation else { continue }
+                    rules[Scope(action: action)] = setting
+                }
+            }
         } else {
             pairing = UUID().uuidString; mode = .never; blocked = []
             store.set(pairing, forKey: key + ".id")
@@ -60,17 +81,21 @@ import OpenClawKit
     }
 
     private func save() {
-        store.set(["origin": origin, "pairing": pairing, "mode": mode.rawValue,
+        var savedRules = [String: String]()
+        for (scope, value) in rules where !scope.action.isFile { savedRules[scope.action.rawValue] = value.rawValue }
+        store.set(["origin": origin, "pairing": pairing, "mode": mode.rawValue, "capabilities": savedRules,
                    "blocked": blocked.sorted()] as [String: Any], forKey: key)
     }
 
     func forget() {
         connection(false); origin = ""; mode = .never; blocked = []
+        rules = [:]; folders = [:]
         store.removeObject(forKey: key); store.removeObject(forKey: key + ".id")
     }
 
     private func interrupt() {
         permit?.revoke(); permit = nil
+        native.stop()
         revision += 1; current = nil; prompt.dismiss()
     }
 
@@ -80,7 +105,51 @@ import OpenClawKit
     }
 
     func connection(_ connected: Bool) {
+        endSessions()
         invalidate(); online = connected && !origin.isEmpty
+    }
+
+    private func endSessions() {
+        for timer in timers.values { timer.cancel() }
+        timers.removeAll(); temporaryRules.removeAll()
+    }
+
+    func revokeAll() {
+        endSessions(); rules = [:]; folders = [:]; select(.never)
+    }
+
+    func addFolder(_ url: URL) throws {
+        let folder = try SelectedFolder(url)
+        removeFolder(folder.path)
+        folders[folder.path] = folder
+    }
+
+    func removeFolder(_ path: String) {
+        interrupt()
+        for action in Capability.allCases where action.isFile {
+            configure(Scope(action: action, folder: path), .never)
+        }
+        folders[path] = nil
+    }
+
+    func configure(_ scope: Scope, _ value: Mode) {
+        interrupt(); timers.removeValue(forKey: scope)?.cancel(); temporaryRules[scope] = nil
+        rules[scope] = value == .always && scope.action.requiresConfirmation ? .ask : value
+        save()
+    }
+
+    func allowTemporarily(_ scope: Scope, minutes: Int?) {
+        guard online, !scope.action.requiresConfirmation else { return }
+        configure(scope, .never)
+        let end = minutes.map { now().advanced(by: .seconds($0 * 60)) }
+        temporaryRules[scope] = Grant(names: nil, end: end)
+        if let end {
+            timers[scope] = Task { [weak self] in
+                do { try await Task.sleep(until: end, clock: .continuous) } catch { return }
+                guard !Task.isCancelled else { return }
+                self?.configure(scope, .never)
+            }
+        }
     }
 
     func cancel(_ id: String) {
@@ -117,13 +186,13 @@ import OpenClawKit
     func invoke(_ request: BridgeInvokeRequest) async -> BridgeInvokeResponse {
         let names = Lookup.validated(request)
         func reply(_ payload: String? = nil) -> BridgeInvokeResponse {
-            let event = AccessLog.Event(time: Date(), allowed: payload != nil, count: names?.count ?? 0)
+            let title = request.command == "system.which" ? "Executable lookup" : (Capability(rawValue: request.command)?.title ?? "Unknown request")
+            let event = AccessLog.Event(time: Date(), allowed: payload != nil, count: names?.count ?? 0, action: title)
             do { try log.append(event); refreshLog() }
             catch { logError = "Saving activity: \(error.localizedDescription)" }
             return .init(id: request.id, ok: payload != nil, payloadJSON: payload)
         }
-        guard online, current == nil, let names, !Task.isCancelled,
-              names.allSatisfy({ !blocked.contains($0.lowercased()) }) else { return reply() }
+        guard online, current == nil, !Task.isCancelled else { return reply() }
         let budget = min(request.timeoutMs ?? 15000, 15000)
         guard budget > 500 else { return reply() }
         let deadline = now().advanced(by: .milliseconds(budget - 500))
@@ -133,6 +202,31 @@ import OpenClawKit
         func valid() -> Bool {
             stamp == revision && online && !Task.isCancelled && now() < deadline
         }
+        if request.command != "system.which" {
+            guard let action = LocalAction(request) else { return reply() }
+            let scope = action.scope
+            let folder = scope.folder.flatMap { folders[$0] }
+            guard !scope.action.isFile || folder != nil else { return reply() }
+            let rule = rules[scope] ?? .never
+            let temporary = temporaryRules[scope]
+            let cutoff = min(temporary?.end ?? deadline, deadline)
+            if rule == .ask {
+                let answer = await prompt.ask(origin, [action.description], until: deadline, action: scope.action)
+                guard answer == .once, valid() else { return reply() }
+            } else {
+                guard !scope.action.requiresConfirmation, rule == .always || temporary != nil else { return reply() }
+            }
+            guard valid(), now() < cutoff else { return reply() }
+            do {
+                let result = try await native.perform(action, folder: folder, deadline: cutoff)
+                guard valid(), now() < cutoff else { return reply() }
+                return reply(result)
+            } catch {
+                if valid() { actionError = "\(scope.action.title): \(error.localizedDescription)" }
+                return reply()
+            }
+        }
+        guard let names, names.allSatisfy({ !blocked.contains($0.lowercased()) }) else { return reply() }
         let covered = grant.map { g in
             (g.end.map { now() < $0 } ?? true) && (g.names.map { $0.isSuperset(of: names) } ?? true)
         } ?? false

@@ -1,6 +1,6 @@
 # ClawLink
 
-Temporary Apple Silicon menu bar target for macOS 15+, using the fork's OpenClawKit. Not an official OpenClaw distribution. No operator login, session hosting, automatic startup or separate service. Only `system.which` in fixed executable directories is available. No command execution, desktop, chat or voice.
+Apple Silicon menu bar app for macOS 15+, using the fork's OpenClawKit. ClawLink starts disconnected. Open the chain icon to review the paired gateway, choose access and revoke individual grants.
 
 1. Quit any previous standalone node. Keep Tailscale connected.
 2. Extract the ad-hoc signed ZIP, move ClawLink to Applications, open it and click the chain icon.
@@ -17,9 +17,19 @@ After pairing, choose Executable lookup. New and upgraded installations default 
 - Blocked names are case insensitive and deny the entire batch. This filters requested names, not executable aliases. Editing the list ends temporary access.
 - Revoke all sets Never without unpairing. Each filesystem check shares a lock with revocation. A check already running can finish before revocation takes effect. After that, no new checks may start under the old permission, even after re-enabling. Changes dismiss pending approvals and suppress unfinished results. Results already handed to OpenClawKit may still arrive. Node access off disconnects while retaining saved preferences. Forget pairing clears them.
 
+## Capability controls
+
+Each action starts at Never. The paired gateway also needs independent approval for advertised commands. A gateway administrator must explicitly support each `clawlink.*` command before it is usable. macOS separately controls access to devices, screen recording, accessibility and notifications.
+
+- System information (`clawlink.system.info`) shares macOS version and processor count. Notifications (`system.notify`) accept a title and body. Choose Ask, a timed grant, until disconnect, or Always.
+- Add folder selects a directory for this app session. Choose read, write and delete separately. `clawlink.file.read`, `.write` and `.delete` take an exact folder path and direct child name. Read supports UTF-8 text up to 64 KiB. Write creates or replaces the file with `text`. Delete permanently removes the selected file. Write and delete require local approval for each request.
+- `clawlink.terminal.fixed` requires individual approval of `/usr/bin/uptime`, `/usr/bin/sw_vers` or `/usr/bin/uname -m` in `command`.
+- Each screen snapshot (`screen.snapshot`), camera photo (`camera.snap`), three-second microphone clip (`clawlink.microphone.clip`) and clipboard text read (`clawlink.clipboard.read`) requires a fresh confirmation. Mouse and keyboard (`clawlink.input`) separately accepts a single click at main-display `x`, `y` or a single arrow `key` after confirmation. All parameters are strings. Use `{}` for actions without parameters.
+- Review the full destination and contents before approving changes. Revoking stops further access; completed actions persist.
+
 ## Activity and export
 
-Activity shows the latest 10 decisions, newest first. **Export full log** saves the whole history as UTF-8 text, oldest first. Each line records UTC time, executable lookup, outcome and the number of distinct requested names. Invalid requests count as zero. Program names, paths, request payloads and credentials stay out of the log.
+Activity shows the latest 10 decisions, newest first. **Export full log** saves the whole history as UTF-8 text, oldest first. Each line records UTC time, action, outcome and the number of distinct executable names. Other actions count as zero. Program names, paths, request payloads and credentials stay out of the log.
 
 The local file `~/Library/Application Support/ClawLink/Logs/access.txt` grows until you delete it or storage fills. It survives restarts and forgetting a pairing. Choose **Show in Finder** (folder icon) and move `access.txt` to Trash to delete history. The next decision creates a fresh file. Exported copies are separate. A storage error appears in the menu.
 
