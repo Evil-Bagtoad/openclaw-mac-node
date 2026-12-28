@@ -20,6 +20,7 @@ private final class PhotoReceiver: NSObject, AVCapturePhotoCaptureDelegate {
 enum ActionCompletion: Error { case withheld }
 
 @MainActor protocol ActionBackend {
+    var hasAdmittedFileOperation: Bool { get }
     func beginRevocation()
     func stop()
     func perform(_ action: LocalAction, folder: SelectedFolder?, deadline: ContinuousClock.Instant) async throws -> String
@@ -38,12 +39,12 @@ enum ActionCompletion: Error { case withheld }
     private var generation = 0
     private var cleanup: (() -> Void)?
 
+    var hasAdmittedFileOperation: Bool { filePermit?.hasAdmittedOperation == true }
     func beginRevocation() { filePermit?.beginRevocation() }
 
     func stop() {
         beginRevocation()
         generation += 1
-        filePermit?.revoke(); filePermit = nil
         cleanup?(); cleanup = nil
     }
 
@@ -79,6 +80,7 @@ enum ActionCompletion: Error { case withheld }
             guard let folder else { throw POSIXError(.EPERM) }
             let permit = FilePermit(until: deadline, now: now)
             filePermit = permit
+            defer { if filePermit === permit { filePermit = nil } }
             return try await folder.perform(action, permit: permit, beforeStep: beforeFileStep)
         case .terminal:
             let process = Process(), pipe = Pipe()

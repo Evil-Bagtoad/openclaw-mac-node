@@ -16,9 +16,10 @@ final class FilePermit: Sendable {
         revoked.store(true, ordering: .releasing)
     }
 
-    func revoke() {
-        beginRevocation()
-        lock.withLock {} // Drain only the syscall that was already admitted.
+    var hasAdmittedOperation: Bool {
+        guard lock.try() else { return true }
+        lock.unlock()
+        return false
     }
 
     func run<T>(_ operation: () throws -> T) throws -> T {

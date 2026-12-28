@@ -25,6 +25,7 @@ extension LookupPrompt {
     @Published private(set) var blocked = Set<String>()
     @Published private(set) var grant: Grant?
     @Published private(set) var online = false
+    @Published private(set) var drainingRevision: Int?
     @Published private(set) var events = [AccessLog.Event]()
     @Published private(set) var logError: String?
     @Published private(set) var rules = [Scope: Mode]()
@@ -119,7 +120,11 @@ extension LookupPrompt {
 
     private func interrupt() {
         beginRevocation()
-        permit?.revoke(); permit = nil
+        // Close admission first. Only the interrupted worker can clear its drain marker.
+        if current != nil && (permit?.hasAdmittedProbe == true || native.hasAdmittedFileOperation) {
+            drainingRevision = revision
+        }
+        permit = nil
         native.stop()
         revision += 1; current = nil; activeScope = nil; usingOverride = false; prompt.dismiss()
     }
@@ -287,13 +292,16 @@ extension LookupPrompt {
             return .init(id: request.id, ok: payload != nil, payloadJSON: payload)
         }
         if let end = allCommandsUntil, now() >= end { endAllCommands() }
-        guard online, current == nil, !Task.isCancelled else { return reply() }
+        guard online, current == nil, drainingRevision == nil, !Task.isCancelled else { return reply() }
         let budget = min(request.timeoutMs ?? 15000, 15000)
         guard budget > 500 else { return reply() }
         let deadline = now().advanced(by: .milliseconds(budget - 500))
         let stamp = revision
         current = request.id
-        defer { if stamp == revision { current = nil; permit = nil; activeScope = nil; usingOverride = false } }
+        defer {
+            if drainingRevision == stamp { drainingRevision = nil }
+            if stamp == revision { current = nil; permit = nil; activeScope = nil; usingOverride = false }
+        }
         func valid() -> Bool {
             stamp == revision && online && !Task.isCancelled && now() < deadline
         }

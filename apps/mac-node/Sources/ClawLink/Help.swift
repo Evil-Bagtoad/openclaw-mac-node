@@ -158,6 +158,7 @@ private struct GuideTopic {
             "Choose Ask every time to review the title and message, a temporary option for a short session, or Always allow for future alerts."
         ], examples: [], result: "macOS delivers approved alerts using your notification settings."),
         .init(goal: "Stop access or remove the pairing", steps: [
+            "Stopping… means a file operation is finishing. ClawLink pauses new requests and discards the old result. You can still edit your settings.",
             "For one action, choose Never or use Revoke on its timer. For a pause, switch Node access off. This disconnects ClawLink and ends temporary grants. Turn it on again to reuse saved settings.",
             "To reset access, click Revoke all permissions. ClawLink sets the actions to Never, clears selected folders and keeps the pairing and saved exclusions.",
             "To unlink this Mac, choose Forget pairing. This clears saved rules and brings back the join field. Ask your administrator to remove the device on the server too. Use a fresh link to pair again."

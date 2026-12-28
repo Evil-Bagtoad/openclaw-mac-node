@@ -26,6 +26,7 @@ private final class Probes: Sendable {
 }
 
 @MainActor private final class TestActions: ActionBackend {
+    var hasAdmittedFileOperation = false
     var during: (() -> Void)?
     var suspend: (() async -> Void)?
     var withheld = false
@@ -316,14 +317,16 @@ final class LinkTests: XCTestCase {
         let request = BridgeInvokeRequest(id: "1", command: "system.which", paramsJSON: #"{"bins":["ls"]}"#)
         let work = Task { defer { signal.finish() }; return await gate.invoke(request) }
         for await _ in started {}
-        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(100)) {
-            let policy = UserDefaults(suiteName: suite)?.dictionary(forKey: "ClawLink.lookup.v1")
-            XCTAssertEqual(policy?["mode"] as? String, "Never")
-            release.signal()
-        }
         gate.select(.never)
-        XCTAssertTrue(spy.finished.withLock { $0 })
+        XCTAssertFalse(spy.finished.withLock { $0 })
+        XCTAssertNotNil(gate.drainingRevision)
+        XCTAssertEqual(store.dictionary(forKey: "ClawLink.lookup.v1")?["mode"] as? String, "Never")
+        gate.select(.always)
+        let busy = await gate.invoke(request)
+        XCTAssertFalse(busy.ok); XCTAssertEqual(spy.count, 1)
+        release.signal()
         let result = await work.value
+        XCTAssertTrue(spy.finished.withLock { $0 }); XCTAssertNil(gate.drainingRevision)
         XCTAssertNil(result.payloadJSON); XCTAssertFalse(result.ok); XCTAssertEqual(spy.count, 1)
         gate.select(.always)
         let miss = await gate.invoke(request)
@@ -484,7 +487,7 @@ final class LinkTests: XCTestCase {
                         }
                     }
                     for await _ in started {}
-                    if revoke { permit.revoke() } else { spy.clock.withLock { $0 = end } }
+                    if revoke { permit.beginRevocation() } else { spy.clock.withLock { $0 = end } }
                     release.signal()
                     do { _ = try await work.value; XCTFail("Operation continued after cutoff") }
                     catch is CancellationError {}

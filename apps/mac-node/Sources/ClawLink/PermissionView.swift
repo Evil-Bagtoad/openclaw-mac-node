@@ -243,6 +243,7 @@ struct ActivityView: View {
     @State private var status: String?
 
     var body: some View {
+        if gate.drainingRevision != nil { Text("Stopping… Waiting for a file operation to finish.").font(.caption) }
         if let error = gate.logError { Text(error).foregroundStyle(.red).font(.caption) }
         DisclosureGroup("Activity · Latest 10") {
             ScrollView {

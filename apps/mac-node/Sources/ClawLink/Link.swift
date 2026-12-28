@@ -28,7 +28,7 @@ final class NoRedirect: NSObject, URLSessionTaskDelegate {
 }
 
 final class LookupPermit: Sendable {
-    private let active = Mutex(true)
+    private let active = NSLock()
     private let revoking = Atomic(false)
     private let deadline: ContinuousClock.Instant
     private let now: @Sendable () -> ContinuousClock.Instant
@@ -38,14 +38,15 @@ final class LookupPermit: Sendable {
     func beginRevocation() {
         revoking.store(true, ordering: .releasing)
     }
-    func revoke() {
-        beginRevocation()
-        active.withLock { $0 = false }
+    var hasAdmittedProbe: Bool {
+        guard active.try() else { return true }
+        active.unlock()
+        return false
     }
     func check(_ path: String, using probe: @Sendable (String) -> Bool) -> Bool? {
         // Never release the lock between permission check and filesystem access.
-        active.withLock { allowed in
-            guard allowed, !revoking.load(ordering: .acquiring), !Task.isCancelled, now() < deadline else { return nil }
+        active.withLock {
+            guard !revoking.load(ordering: .acquiring), !Task.isCancelled, now() < deadline else { return nil }
             return probe(path)
         }
     }
