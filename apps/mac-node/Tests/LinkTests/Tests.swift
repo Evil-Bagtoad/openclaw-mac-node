@@ -144,7 +144,8 @@ final class LinkTests: XCTestCase {
         defer { store.removePersistentDomain(forName: suite) }
         let url = try XCTUnwrap(URL(string: "wss://test.ts.net"))
         let request = BridgeInvokeRequest(id: "1", command: "system.which", paramsJSON: #"{"bins":["git","ls"]}"#)
-        for change in ["disable", "reenable", "disconnect", "block", "cancel", "task", "forget", "expire", "final", "all"] {
+        for change in ["disable", "reenable", "disconnect", "block", "cancel", "task", "forget", "expire", "final", "all",
+                       "overrideStop", "overrideDisable", "overrideExpire"] {
             let pauseAt = change == "final" ? 2 : 1
             let spy = Probes()
             let (started, signal) = AsyncStream<Void>.makeStream()
@@ -153,8 +154,12 @@ final class LinkTests: XCTestCase {
                 if spy.count == pauseAt { signal.finish(); for await _ in release {} }
             }, probe: { _ in spy.hit() })
             gate.bind(url, fresh: true); gate.connection(true); gate.select(.always)
-            if change == "expire" {
-                gate.temporary(minutes: 5)
+            if change.hasPrefix("override") {
+                gate.select(.never)
+                gate.allowAllCommands(minutes: 5, context: gate.commandContext)
+            }
+            if change == "expire" { gate.temporary(minutes: 5) }
+            if change == "expire" || change == "overrideExpire" {
                 spy.clock.withLock { $0 = $0.advanced(by: .seconds(299)) }
             }
             let task = Task {
@@ -163,7 +168,8 @@ final class LinkTests: XCTestCase {
             }
             for await _ in started {}
             switch change {
-            case "disable", "final": gate.select(.never)
+            case "disable", "final", "overrideDisable": gate.select(.never)
+            case "overrideStop": gate.endAllCommands()
             case "all": gate.revokeAll()
             case "reenable": gate.select(.never); gate.select(.always)
             case "disconnect": gate.connection(false); gate.connection(true)
@@ -171,7 +177,7 @@ final class LinkTests: XCTestCase {
             case "cancel": gate.cancel(request.id)
             case "task": task.cancel()
             case "forget": gate.forget()
-            case "expire": spy.clock.withLock { $0 = $0.advanced(by: .seconds(1)) }
+            case "expire", "overrideExpire": spy.clock.withLock { $0 = $0.advanced(by: .seconds(1)) }
             default: XCTFail(change)
             }
             resume.finish()
@@ -179,6 +185,11 @@ final class LinkTests: XCTestCase {
             XCTAssertEqual(spy.count, pauseAt, change)
             XCTAssertEqual(gate.events.first?.outcome, change == "final" ? .withheld : .cancelled)
             XCTAssertFalse(result.ok, change); XCTAssertNil(result.payloadJSON, change)
+            if change.hasPrefix("override") {
+                let retry = await gate.invoke(request)
+                XCTAssertFalse(retry.ok, change); XCTAssertNil(gate.allCommandsUntil, change)
+                XCTAssertEqual(gate.mode, .never, change); XCTAssertEqual(spy.count, pauseAt, change)
+            }
             if change == "reenable" {
                 let fresh = await gate.invoke(request)
                 XCTAssertTrue(fresh.ok); XCTAssertEqual(spy.count, 3)
@@ -517,6 +528,27 @@ final class LinkTests: XCTestCase {
         let covered = await gate.invoke(lookup)
         XCTAssertTrue(covered.ok); XCTAssertEqual(prompt.calls, 1)
         gate.connection(false)
+    }
+
+    @MainActor func testNativeCommandOutputAndExit() async throws {
+        let backend = NativeActions(now: { .now })
+        func run(_ executable: String, _ arguments: [String]) async throws -> String {
+            let fields: [String: Any] = ["executable": executable, "arguments": arguments, "directory": "/"]
+            let raw = String(decoding: try JSONSerialization.data(withJSONObject: fields), as: UTF8.self)
+            let action = try XCTUnwrap(LocalAction(.init(id: "output", command: CommandRequest.route, paramsJSON: raw)))
+            return try await backend.perform(action, folder: nil, deadline: .now + .seconds(5))
+        }
+        let result = try await run("/usr/bin/printf", ["%65536s", "x"])
+        let data = try JSONDecoder().decode([String: String].self, from: Data(result.utf8))
+        XCTAssertEqual(data["stdout"], String(repeating: " ", count: 65535) + "x")
+        do {
+            _ = try await run("/usr/bin/printf", ["%65537s", "x"])
+            XCTFail("Over-limit output was accepted")
+        } catch let error as POSIXError { XCTAssertEqual(error.code, .EFBIG) }
+        do {
+            _ = try await run("/usr/bin/false", [])
+            XCTFail("Nonzero exit was accepted")
+        } catch let error as POSIXError { XCTAssertEqual(error.code, .EIO) }
     }
 
     @MainActor func testRuntimeCommandDecisions() async throws {
