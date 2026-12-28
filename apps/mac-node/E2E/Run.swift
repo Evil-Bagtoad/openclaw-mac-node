@@ -55,7 +55,7 @@ import OpenClawKit
         }
         gate.configure(Scope(action: .info), .always)
         gate.configure(Scope(action: .terminal, command: "/usr/bin/uname -m"), .ask)
-        let session = GatewayNodeSession()
+        let session = GatewayNodeSession(trackAllInvokeCancellations: true)
         let options = GatewayConnectOptions(role: "node", scopes: [], scopesAreExplicit: true,
             caps: ["system"], commands: ["system.which"] + Capability.allCases.map(\.rawValue), permissions: [:], clientId: "openclaw-macos",
             clientMode: "node", clientDisplayName: "ClawLink test", deviceIdentityProfile: .node,

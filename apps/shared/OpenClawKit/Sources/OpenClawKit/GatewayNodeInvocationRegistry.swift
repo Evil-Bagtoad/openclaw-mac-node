@@ -33,11 +33,13 @@ struct GatewayNodeInvocationRegistry {
 
     private var invocations: [UUID: Invocation] = [:]
 
-    mutating func register(requestID: String, command: String, admissionGeneration: UInt64) -> UUID? {
+    mutating func register(
+        requestID: String, command: String, admissionGeneration: UInt64, trackCancellation: Bool = false) -> UUID?
+    {
         let waitsForRouteTeardown = command == OpenClawComputerCommand.act.rawValue ||
             command == OpenClawCameraCommand.ptzControl.rawValue ||
             OpenClawTalkCommand(rawValue: command) != nil
-        guard waitsForRouteTeardown || command == OpenClawSystemCommand.notify.rawValue ||
+        guard trackCancellation || waitsForRouteTeardown || command == OpenClawSystemCommand.notify.rawValue ||
             command == OpenClawChatCommand.push.rawValue || command == OpenClawWatchCommand.notify.rawValue
         else { return nil }
         let id = UUID()

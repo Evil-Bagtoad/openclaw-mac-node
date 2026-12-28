@@ -101,7 +101,7 @@ struct ClawLinkApp: App {
         generation += 1
         let epoch = generation
         active = true; input = ""; status = "Connecting…"
-        let session = GatewayNodeSession()
+        let session = GatewayNodeSession(trackAllInvokeCancellations: true)
         connection = session
         task = Task {
             do {

@@ -165,7 +165,15 @@ public actor GatewayNodeSession {
         let pluginSurfaceUrls: [String: AnyCodable]?
     }
 
-    public init() {}
+    private let trackAllInvokeCancellations: Bool
+
+    public init() {
+        self.trackAllInvokeCancellations = false
+    }
+
+    public init(trackAllInvokeCancellations: Bool) {
+        self.trackAllInvokeCancellations = trackAllInvokeCancellations
+    }
 
     private func connectOptionsKey(_ options: GatewayConnectOptions) -> ConnectOptionsKey {
         func sorted(_ values: [String]) -> String {
@@ -1161,7 +1169,8 @@ extension GatewayNodeSession {
             let invokeID = self.activeInvokes.register(
                 requestID: request.id,
                 command: request.command,
-                admissionGeneration: admissionGeneration)
+                admissionGeneration: admissionGeneration,
+                trackCancellation: self.trackAllInvokeCancellations)
             // GatewayChannel waits for push handling before it rearms receive. Run device work
             // separately so a long invoke cannot starve heartbeats or later node requests.
             Task.detached { [weak self] in

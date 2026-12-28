@@ -23,6 +23,8 @@ After pairing, open Commands. Each command has an independent Never, Ask every t
 
 ## Capability controls
 
+ClawLink opts into the fork's OpenClawKit cancellation registry for every invocation. Requests are registered before the next frame is received, so a following cancellation also covers work waiting to start. Changing routes retires requests from the previous connection. Other clients retain the default command-specific behavior.
+
 The result cutoff is the return from the local permission gate. ClawLink also checks the session before returning a response to OpenClawKit, which checks the route and socket generation before sending. Revocation cannot recall a response already handed to the transport or undo a completed action. Selected-folder operations run off the main actor. Revocation prevents the next file operation and waits for an already admitted operation to finish; closing handles and removing temporary files still run.
 
 Each action starts at Never. The Gateway checks its command policy and the node's effective commands before routing a request. `system.which` requires desktop approval; `system.notify` is in the macOS defaults, subject to Gateway policy. The ten `clawlink.*` commands are custom and absent from those defaults. Advertising a command does not grant access. The loopback fixture tests node behavior, not live Gateway authorization. macOS separately controls access to devices, screen recording, accessibility and notifications.
