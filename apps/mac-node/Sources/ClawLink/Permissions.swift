@@ -154,9 +154,11 @@ extension LookupPrompt {
     }
 
     func setNewCommandPrompts(_ enabled: Bool) {
+        guard enabled != askForNewCommands else { return }
         commandContext = UUID()
         askForNewCommands = enabled
-        if activeScope?.action == .terminal { interrupt() }
+        if !enabled, let scope = activeScope, scope.action == .terminal,
+           rules[scope] == nil, !usingOverride { interrupt() }
         save()
     }
 

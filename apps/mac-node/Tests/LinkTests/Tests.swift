@@ -530,6 +530,33 @@ final class LinkTests: XCTestCase {
         gate.connection(false)
     }
 
+    @MainActor func testNativeCommandCancellationAndDeadline() async throws {
+        let raw = #"{"executable":"/bin/sleep","arguments":["8"],"directory":"/"}"#
+        let action = try XCTUnwrap(LocalAction(.init(id: "sleep", command: CommandRequest.route, paramsJSON: raw)))
+        for reason in ["stop", "cancel", "deadline"] {
+            var child: Process?
+            let (ready, signal) = AsyncStream<Void>.makeStream()
+            let backend = NativeActions(now: { .now }, didLaunch: { child = $0; signal.finish() })
+            let task = Task { @MainActor in
+                defer { signal.finish() }
+                let budget: Duration = reason == "deadline" ? .seconds(2) : .seconds(4)
+                return try await backend.perform(action, folder: nil, deadline: .now + budget)
+            }
+            for await _ in ready {}
+            if reason == "stop" { backend.stop() }
+            if reason == "cancel" { task.cancel() }
+            do {
+                _ = try await task.value
+                XCTFail("Cancelled command returned output: \(reason)")
+            } catch is CancellationError {}
+            let process = try XCTUnwrap(child, reason)
+            let limit = ContinuousClock.now + .seconds(2)
+            while process.isRunning && ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(20)) }
+            XCTAssertFalse(process.isRunning, reason)
+            if !process.isRunning { XCTAssertEqual(process.terminationReason, .uncaughtSignal, reason) }
+        }
+    }
+
     @MainActor func testNativeCommandOutputAndExit() async throws {
         let backend = NativeActions(now: { .now })
         func run(_ executable: String, _ arguments: [String]) async throws -> String {
@@ -578,8 +605,16 @@ final class LinkTests: XCTestCase {
         prompt.answer = .always; await verify(second, true)
         gate.bind(url); gate.connection(true)
         await verify(first, false); await verify(second, true); XCTAssertEqual(prompt.calls, 3)
-        prompt.answer = .session; await verify(third, true); await verify(third, true)
+        backend.during = { gate.setNewCommandPrompts(false) }
+        await verify(second, true)
+        XCTAssertFalse(gate.askForNewCommands)
+        gate.setNewCommandPrompts(true)
+        prompt.during = { gate.setNewCommandPrompts(false) }
+        await verify(third, false)
         XCTAssertEqual(prompt.calls, 4)
+        gate.setNewCommandPrompts(true)
+        prompt.answer = .session; await verify(third, true); await verify(third, true)
+        XCTAssertEqual(prompt.calls, 5)
         let old = gate.commandContext
         gate.connection(false); gate.connection(true)
         gate.allowAllCommands(minutes: 5, context: old); XCTAssertNil(gate.allCommandsUntil)

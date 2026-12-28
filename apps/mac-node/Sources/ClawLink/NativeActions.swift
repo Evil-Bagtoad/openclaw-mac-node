@@ -29,7 +29,10 @@ enum ActionCompletion: Error { case withheld }
     private let now: @Sendable () -> ContinuousClock.Instant
     private let beforeFileStep: @Sendable () -> Void
     private var filePermit: FilePermit?
-    init(now: @escaping @Sendable () -> ContinuousClock.Instant, beforeFileStep: @escaping @Sendable () -> Void = {}) {
+    private let didLaunch: @MainActor (Process) -> Void
+    init(now: @escaping @Sendable () -> ContinuousClock.Instant, beforeFileStep: @escaping @Sendable () -> Void = {},
+         didLaunch: @escaping @MainActor (Process) -> Void = { _ in }) {
+        self.didLaunch = didLaunch
         self.now = now; self.beforeFileStep = beforeFileStep
     }
     private var generation = 0
@@ -113,6 +116,7 @@ enum ActionCompletion: Error { case withheld }
                 if process.isRunning { process.terminate() }
                 reader.closeFile()
             }
+            didLaunch(process)
             while process.isRunning {
                 try drain()
                 do { try await Task.sleep(for: .milliseconds(25)) }
