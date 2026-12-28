@@ -89,14 +89,20 @@ extension LookupPrompt {
                    "blocked": blocked.sorted()] as [String: Any], forKey: key)
     }
 
-    func forget() {
+    func beginRevocation() {
+        native.beginRevocation()
         permit?.beginRevocation()
+    }
+
+    func forget() {
+        beginRevocation()
         store.removeObject(forKey: key); store.removeObject(forKey: key + ".id")
         connection(false); origin = ""; mode = .never; blocked = []
         rules = [:]; folders = [:]
     }
 
     private func interrupt() {
+        beginRevocation()
         permit?.revoke(); permit = nil
         native.stop()
         revision += 1; current = nil; activeScope = nil; prompt.dismiss()
@@ -108,6 +114,7 @@ extension LookupPrompt {
     }
 
     func connection(_ connected: Bool) {
+        beginRevocation()
         endSessions()
         invalidate(global: true); online = connected && !origin.isEmpty
     }
@@ -118,7 +125,7 @@ extension LookupPrompt {
     }
 
     func revokeAll() {
-        permit?.beginRevocation()
+        beginRevocation()
         rules = [:]; mode = .never; save()
         endSessions(); invalidate(global: true); folders = [:]
     }
@@ -130,6 +137,7 @@ extension LookupPrompt {
     }
 
     func removeFolder(_ path: String) {
+        if activeScope?.folder == path { native.beginRevocation() }
         for action in Capability.allCases where action.isFile {
             configure(Scope(action: action, folder: path), .never)
         }
@@ -137,6 +145,7 @@ extension LookupPrompt {
     }
 
     func configure(_ scope: Scope, _ value: Mode) {
+        if activeScope == scope { native.beginRevocation() }
         timers.removeValue(forKey: scope)?.cancel(); temporaryRules[scope] = nil
         rules[scope] = value == .always && scope.action.requiresConfirmation ? .ask : value
         save()

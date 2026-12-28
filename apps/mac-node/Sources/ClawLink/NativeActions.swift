@@ -19,18 +19,27 @@ private final class PhotoReceiver: NSObject, AVCapturePhotoCaptureDelegate {
 enum ActionCompletion: Error { case withheld }
 
 @MainActor protocol ActionBackend {
+    func beginRevocation()
     func stop()
     func perform(_ action: LocalAction, folder: SelectedFolder?, deadline: ContinuousClock.Instant) async throws -> String
 }
 
 @MainActor final class NativeActions: ActionBackend {
     private let now: @Sendable () -> ContinuousClock.Instant
-    init(now: @escaping @Sendable () -> ContinuousClock.Instant) { self.now = now }
+    private let beforeFileStep: @Sendable () -> Void
+    private var filePermit: FilePermit?
+    init(now: @escaping @Sendable () -> ContinuousClock.Instant, beforeFileStep: @escaping @Sendable () -> Void = {}) {
+        self.now = now; self.beforeFileStep = beforeFileStep
+    }
     private var generation = 0
     private var cleanup: (() -> Void)?
 
+    func beginRevocation() { filePermit?.beginRevocation() }
+
     func stop() {
+        beginRevocation()
         generation += 1
+        filePermit?.revoke(); filePermit = nil
         cleanup?(); cleanup = nil
     }
 
@@ -64,7 +73,9 @@ enum ActionCompletion: Error { case withheld }
             return try encode(["macOS": system.operatingSystemVersionString, "processors": String(system.processorCount)])
         case .read, .write, .delete:
             guard let folder else { throw POSIXError(.EPERM) }
-            return try folder.perform(action) { try check() }
+            let permit = FilePermit(until: deadline, now: now)
+            filePermit = permit
+            return try await folder.perform(action, permit: permit, beforeStep: beforeFileStep)
         case .terminal:
             guard let command = action.fields["command"], LocalAction.commands.contains(command) else { throw POSIXError(.EINVAL) }
             let words = command.components(separatedBy: " ")

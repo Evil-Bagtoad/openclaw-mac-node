@@ -1,8 +1,36 @@
 import Foundation
 import Darwin
+import Synchronization
+
+final class FilePermit: Sendable {
+    private let revoked = Atomic(false)
+    private let lock = NSLock()
+    private let deadline: ContinuousClock.Instant
+    private let now: @Sendable () -> ContinuousClock.Instant
+
+    init(until deadline: ContinuousClock.Instant, now: @escaping @Sendable () -> ContinuousClock.Instant) {
+        self.deadline = deadline; self.now = now
+    }
+
+    func beginRevocation() {
+        revoked.store(true, ordering: .releasing)
+    }
+
+    func revoke() {
+        beginRevocation()
+        lock.withLock {} // Drain only the syscall that was already admitted.
+    }
+
+    func run<T>(_ operation: () throws -> T) throws -> T {
+        try lock.withLock {
+            guard !revoked.load(ordering: .acquiring), !Task.isCancelled, now() < deadline else { throw CancellationError() }
+            return try operation()
+        }
+    }
+}
 
 // The picker grants this open directory, not whatever might later replace its path.
-final class SelectedFolder {
+final class SelectedFolder: Sendable {
     let path: String
     private let fd: Int32
     private static var failure: POSIXError { POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
@@ -19,48 +47,44 @@ final class SelectedFolder {
     }
     deinit { close(fd) }
 
-    func perform(_ request: LocalAction, check: () throws -> Void) throws -> String {
+    @concurrent func perform(_ request: LocalAction, permit: FilePermit, beforeStep: @Sendable () -> Void = {}) async throws -> String {
+        func step<T>(_ operation: () throws -> T) throws -> T {
+            beforeStep()
+            return try permit.run(operation)
+        }
         guard request.scope.folder == path, let name = request.fields["name"] else { throw POSIXError(.EINVAL) }
         var saved = stat(), current = stat()
-        try check()
-        guard fstat(fd, &saved) == 0 else { throw Self.failure }
-        try check()
-        guard lstat(path, &current) == 0,
+        guard try step({ fstat(fd, &saved) }) == 0 else { throw Self.failure }
+        guard try step({ lstat(path, &current) }) == 0,
               saved.st_ino == current.st_ino, saved.st_dev == current.st_dev else { throw POSIXError(.ESTALE) }
         if request.scope.action == .write, let text = request.fields["text"] {
             let temp = ".clawlink-" + UUID().uuidString
-            try check()
-            let created = openat(fd, temp, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0o600)
+            let created = try step { openat(fd, temp, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0o600) }
             guard created >= 0 else { throw Self.failure }
             let file = FileHandle(fileDescriptor: created, closeOnDealloc: true)
             do {
-                try check()
-                try file.write(contentsOf: Data(text.utf8)); try file.close()
-                try check()
-                if renameat(fd, temp, fd, name) != 0 { throw Self.failure }
+                try step { try file.write(contentsOf: Data(text.utf8)) }
+                try file.close()
+                if try step({ renameat(fd, temp, fd, name) }) != 0 { throw Self.failure }
             } catch {
                 unlinkat(fd, temp, 0); throw error
             }
             return "{}"
         }
-        try check()
-        let opened = openat(fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        let opened = try step { openat(fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK) }
         guard opened >= 0 else { throw Self.failure }
         let file = FileHandle(fileDescriptor: opened, closeOnDealloc: true)
         var info = stat()
-        try check()
-        guard fstat(opened, &info) == 0, (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG), info.st_nlink == 1 else {
+        guard try step({ fstat(opened, &info) }) == 0, (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG), info.st_nlink == 1 else {
             throw POSIXError(.EPERM)
         }
         if request.scope.action == .delete {
             try file.close()
-            try check()
-            guard unlinkat(fd, name, 0) == 0 else { throw Self.failure }
+            guard try step({ unlinkat(fd, name, 0) }) == 0 else { throw Self.failure }
             return "{}"
         }
         guard request.scope.action == .read, info.st_size <= 65536 else { throw POSIXError(.EFBIG) }
-        try check()
-        let data = try file.read(upToCount: 65537) ?? Data()
+        let data = try step { try file.read(upToCount: 65537) } ?? Data()
         try file.close()
         guard data.count <= 65536, let text = String(data: data, encoding: .utf8) else { throw POSIXError(.EINVAL) }
         return String(decoding: try JSONEncoder().encode(["text": text]), as: UTF8.self)

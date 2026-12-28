@@ -69,6 +69,7 @@ struct ClawLinkApp: App {
     }
 
     func forget() {
+        gate.beginRevocation()
         UserDefaults.standard.removeObject(forKey: "endpoint")
         gate.forget()
         stop()
@@ -138,7 +139,9 @@ struct ClawLinkApp: App {
 
     private func invoke(_ request: BridgeInvokeRequest, epoch: Int) async -> BridgeInvokeResponse {
         guard generation == epoch, active, online else { return .init(id: request.id, ok: false) }
-        return await gate.invoke(request)
+        let response = await gate.invoke(request)
+        guard generation == epoch, active, online, !Task.isCancelled else { return .init(id: request.id, ok: false) }
+        return response
     }
 
     private func cancel(_ id: String, epoch: Int) {

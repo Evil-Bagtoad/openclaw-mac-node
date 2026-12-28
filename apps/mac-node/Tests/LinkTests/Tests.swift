@@ -32,6 +32,7 @@ private final class Probes: Sendable {
     var fail = false
     var stops = 0
     var calls = 0
+    func beginRevocation() {}
     func stop() { stops += 1 }
     func perform(_ action: LocalAction, folder: SelectedFolder?, deadline: ContinuousClock.Instant) async throws -> String {
         calls += 1
@@ -390,7 +391,7 @@ final class LinkTests: XCTestCase {
         _ = await gate.invoke(request); XCTAssertNil(gate.actionError)
     }
 
-    @MainActor func testFileDeadlineBeforeCommit() throws {
+    @MainActor func testFileDeadlineBeforeCommit() async throws {
         let folder = try SelectedFolder(makeLog().file.deletingLastPathComponent())
         let file = URL(fileURLWithPath: folder.path).appending(path: "sample.txt")
         try "original".write(to: file, atomically: true, encoding: .utf8)
@@ -399,14 +400,89 @@ final class LinkTests: XCTestCase {
             if capability == .write { fields["text"] = "replacement" }
             let params = String(decoding: try JSONEncoder().encode(fields), as: UTF8.self)
             let action = try XCTUnwrap(LocalAction(.init(id: "test", command: capability.rawValue, paramsJSON: params)))
-            var checks = 0
-            XCTAssertThrowsError(try folder.perform(action) {
-                checks += 1
-                if checks == 5 { throw CancellationError() }
-            }) { XCTAssertTrue($0 is CancellationError) }
-            XCTAssertEqual(checks, 5)
-            XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "original")
-            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["sample.txt"])
+            for cutoff in 1...5 {
+                for revoke in [true, false] {
+                    let spy = Probes()
+                    let end = spy.clock.withLock { $0 + .seconds(10) }
+                    let permit = FilePermit(until: end, now: { spy.clock.withLock { $0 } })
+                    let (started, signal) = AsyncStream<Void>.makeStream()
+                    let release = DispatchSemaphore(value: 0)
+                    let work = Task {
+                        defer { signal.finish() }
+                        return try await folder.perform(action, permit: permit) {
+                            _ = spy.hit()
+                            if spy.count == cutoff {
+                                signal.finish()
+                                if release.wait(timeout: .now() + 3) == .timedOut { XCTFail("File worker blocked the main actor") }
+                            }
+                        }
+                    }
+                    for await _ in started {}
+                    if revoke { permit.revoke() } else { spy.clock.withLock { $0 = end } }
+                    release.signal()
+                    do { _ = try await work.value; XCTFail("Operation continued after cutoff") }
+                    catch is CancellationError {}
+                    XCTAssertEqual(spy.count, cutoff)
+                    XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "original")
+                    XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["sample.txt"])
+                }
+            }
+        }
+    }
+
+    @MainActor func testNativeFileRevocation() async throws {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        let log = try makeLog()
+        let directory = log.file.deletingLastPathComponent().appending(path: "Selected")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let file = directory.appending(path: "sample.txt")
+        try "original".write(to: file, atomically: true, encoding: .utf8)
+        let url = try XCTUnwrap(URL(string: "wss://test.ts.net"))
+        for capability in [Capability.read, .write, .delete] {
+            for cutoff in 1...5 {
+                for change in ["disable", "all", "remove", "disconnect", "forget"] {
+                    let spy = Probes(), prompt = FakePrompt()
+                    let (started, signal) = AsyncStream<Void>.makeStream()
+                    let release = DispatchSemaphore(value: 0)
+                    let backend = NativeActions(now: { .now }, beforeFileStep: {
+                        _ = spy.hit()
+                        if spy.count == cutoff {
+                            signal.finish()
+                            if release.wait(timeout: .now() + 3) == .timedOut { XCTFail("File worker stalled") }
+                        }
+                    })
+                    let gate = PermissionGate(log: log, store: store, prompt: prompt, native: backend)
+                    gate.bind(url, fresh: true); gate.connection(true); try gate.addFolder(directory)
+                    let path = try XCTUnwrap(gate.folders.keys.first)
+                    let scope = Scope(action: capability, folder: path)
+                    gate.configure(scope, .ask); prompt.answer = .once
+                    var fields = ["folder": path, "name": "sample.txt"]
+                    if capability == .write { fields["text"] = "replacement" }
+                    let params = String(decoding: try JSONEncoder().encode(fields), as: UTF8.self)
+                    let work = Task {
+                        defer { signal.finish() }
+                        return await gate.invoke(.init(id: "file", command: capability.rawValue, paramsJSON: params))
+                    }
+                    for await _ in started {}
+                    switch change {
+                    case "disable": gate.configure(scope, .never)
+                    case "all": gate.revokeAll()
+                    case "remove": gate.removeFolder(path)
+                    case "disconnect": gate.connection(false)
+                    case "forget": gate.forget()
+                    default: XCTFail(change)
+                    }
+                    release.signal()
+                    let response = await work.value
+                    XCTAssertFalse(response.ok); XCTAssertNil(response.payloadJSON)
+                    XCTAssertEqual(gate.events.first?.outcome, .cancelled)
+                    XCTAssertEqual(spy.count, cutoff)
+                    XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "original")
+                    XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: path), ["sample.txt"])
+                }
+            }
         }
     }
 
