@@ -3,8 +3,22 @@ import Foundation
 import OpenClawKit
 
 @MainActor private final class FixturePrompt: LookupPrompt {
-    func ask(_ origin: String, _ names: [String], until deadline: ContinuousClock.Instant) async -> PermissionGate.Answer { .once }
-    func dismiss() {}
+    private let panel = ApprovalPanel()
+    private(set) var cancelledID: String?
+    var visible: Bool {
+        NSApp.windows.contains { $0 is NSPanel && $0.title == "ClawLink - Executable lookup" && $0.isVisible }
+    }
+    func ask(_ origin: String, _ names: [String], until deadline: ContinuousClock.Instant) async -> PermissionGate.Answer {
+        await panel.ask(origin, names, until: deadline)
+    }
+    func ask(_ origin: String, _ names: [String], until deadline: ContinuousClock.Instant, action: Capability?) async -> PermissionGate.Answer {
+        .once
+    }
+    func dismiss() { panel.dismiss() }
+    func cancel(_ id: String, gate: PermissionGate) {
+        cancelledID = id
+        gate.cancel(id)
+    }
 }
 
 // CI replaces the app entry point in a disposable copy, never in the shipped binary.
@@ -18,7 +32,8 @@ import OpenClawKit
               DeviceIdentityStore.configureStateDirectory(root) else { throw URLError(.badURL) }
         _ = NSApplication.shared
         let log = AccessLog(file: root.appending(path: "history.txt"))
-        let gate = PermissionGate(log: log, store: store, prompt: FixturePrompt())
+        let prompt = FixturePrompt()
+        let gate = PermissionGate(log: log, store: store, prompt: prompt)
         gate.bind(url, fresh: true)
         let folder = root.appending(path: "files", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
@@ -42,15 +57,24 @@ import OpenClawKit
                 if request.id == "check-0" { await gate.select(.always) }
                 if request.id == "check-1" { await gate.select(.never) }
                 if request.id == "check-5" { await gate.configure(Scope(action: .read, folder: path), .never) }
+                if request.id == "check-8" { await gate.select(.ask) }
                 return result
-            }, onInvokeCancel: { id in await gate.cancel(id) })
+            }, onInvokeCancel: { id in await prompt.cancel(id, gate: gate) })
         let deadline = ContinuousClock.now + .seconds(15)
+        var presented = false
         while !FileManager.default.fileExists(atPath: root.appending(path: "complete").path) {
             guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
+            if !presented && prompt.visible {
+                presented = true
+                try "ready".write(to: root.appending(path: "prompt-ready"), atomically: true, encoding: .utf8)
+            }
             try await Task.sleep(for: .milliseconds(50))
         }
+        guard presented, prompt.cancelledID == "check-9", !prompt.visible, gate.grant == nil else {
+            throw NSError(domain: "ClawLinkFixture", code: 1, userInfo: [NSLocalizedDescriptionKey: "Lookup cancellation did not dismiss the panel cleanly"])
+        }
         await session.disconnect()
-        guard try log.latest().reversed().map(\.allowed) == [false, true, false, true, true, true, false, true, true],
+        guard try log.latest().reversed().map(\.allowed) == [false, true, false, true, true, true, false, true, true, false],
               !FileManager.default.fileExists(atPath: folder.appending(path: "sample.txt").path) else { throw CocoaError(.fileReadCorruptFile) }
         try await log.export(to: root.appending(path: "export.txt"))
     }
