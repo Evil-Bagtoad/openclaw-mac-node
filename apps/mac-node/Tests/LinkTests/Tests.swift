@@ -134,7 +134,7 @@ final class LinkTests: XCTestCase {
         defer { store.removePersistentDomain(forName: suite) }
         let url = try XCTUnwrap(URL(string: "wss://test.ts.net"))
         let request = BridgeInvokeRequest(id: "1", command: "system.which", paramsJSON: #"{"bins":["git","ls"]}"#)
-        for change in ["disable", "reenable", "disconnect", "block", "cancel", "forget", "expire", "final", "all"] {
+        for change in ["disable", "reenable", "disconnect", "block", "cancel", "task", "forget", "expire", "final", "all"] {
             let pauseAt = change == "final" ? 2 : 1
             let spy = Probes()
             let (started, signal) = AsyncStream<Void>.makeStream()
@@ -159,6 +159,7 @@ final class LinkTests: XCTestCase {
             case "disconnect": gate.connection(false); gate.connection(true)
             case "block": gate.setBlocked("ls", true)
             case "cancel": gate.cancel(request.id)
+            case "task": task.cancel()
             case "forget": gate.forget()
             case "expire": spy.clock.withLock { $0 = $0.advanced(by: .seconds(1)) }
             default: XCTFail(change)
@@ -171,6 +172,59 @@ final class LinkTests: XCTestCase {
             if change == "reenable" {
                 let fresh = await gate.invoke(request)
                 XCTAssertTrue(fresh.ok); XCTAssertEqual(spy.count, 3)
+            }
+        }
+    }
+
+    @MainActor func testSuspendedApprovalAcrossRevocation() async throws {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        let url = try XCTUnwrap(URL(string: "wss://test.ts.net"))
+        let lookup = BridgeInvokeRequest(id: "lookup", command: "system.which", paramsJSON: #"{"bins":["ls"]}"#)
+        let camera = BridgeInvokeRequest(id: "camera", command: Capability.camera.rawValue, paramsJSON: "{}")
+        for request in [lookup, camera] {
+            let isLookup = request.command == "system.which"
+            for change in ["cancel", "all", "forget", "reconnect", "reenable", "deadline", "block"] {
+                if !isLookup && change == "block" { continue }
+                let spy = Probes(), prompt = FakePrompt(), backend = TestActions()
+                let gate = PermissionGate(log: try makeLog(), store: store, now: { spy.clock.withLock { $0 } },
+                    prompt: prompt, native: backend, probe: { _ in spy.hit() })
+                gate.bind(url, fresh: true); gate.connection(true); gate.select(.ask)
+                let scope = Scope(action: .camera)
+                gate.configure(scope, .ask)
+                let (started, signal) = AsyncStream<Void>.makeStream()
+                let (release, resume) = AsyncStream<Void>.makeStream()
+                prompt.dismissed = false
+                prompt.answer = isLookup ? .quarterHour : .once
+                prompt.during = { signal.finish(); for await _ in release {} }
+                let work = Task { defer { signal.finish() }; return await gate.invoke(request) }
+                for await _ in started {}
+                XCTAssertEqual(prompt.calls, 1, change)
+                switch change {
+                case "cancel": gate.cancel(request.id)
+                case "all": gate.revokeAll()
+                case "forget": gate.forget()
+                case "reconnect": gate.connection(false); gate.connection(true)
+                case "reenable":
+                    if isLookup { gate.select(.never); gate.select(.ask) }
+                    else { gate.configure(scope, .never); gate.configure(scope, .ask) }
+                case "deadline": spy.clock.withLock { $0 = $0.advanced(by: .seconds(15)) }
+                case "block": gate.setBlocked("ls", true)
+                default: XCTFail(change)
+                }
+                if change != "deadline" { XCTAssertTrue(prompt.dismissed, change) }
+                resume.finish()
+                let stale = await work.value
+                XCTAssertFalse(stale.ok, change); XCTAssertNil(stale.payloadJSON, change)
+                XCTAssertEqual(spy.count, 0, change); XCTAssertEqual(backend.calls, 0, change)
+                XCTAssertNil(gate.grant, change)
+                if change == "reconnect" || change == "reenable" {
+                    prompt.answer = .once
+                    let fresh = await gate.invoke(request)
+                    XCTAssertTrue(fresh.ok, change); XCTAssertEqual(prompt.calls, 2, change)
+                    XCTAssertEqual(spy.count + backend.calls, 1, change)
+                }
             }
         }
     }
