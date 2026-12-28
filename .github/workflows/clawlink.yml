@@ -8,7 +8,7 @@ permissions:
 jobs:
   mac:
     runs-on: macos-26-intel
-    timeout-minutes: 40
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,24 +29,44 @@ jobs:
         shell: bash
         run: |
           swift test -c release 2>&1 | tee "$RUNNER_TEMP/clawlink-swift.log"
-      - name: Launch macOS app and verify transport, revocation and log export
+      - name: Launch macOS app
         working-directory: apps/mac-node
         shell: bash
-        timeout-minutes: 6
+        timeout-minutes: 2
         run: |
           bin="$(swift build -c release --show-bin-path)"
-          export CLAWLINK_E2E="$(mktemp -d)"
           "$bin/ClawLink" & app=$!
           trap 'kill "$app" 2>/dev/null || true' EXIT
           sleep 2
           kill -0 "$app"
           kill "$app"
           trap - EXIT
-          node E2E/gateway.cjs & server=$!
+      - name: Compile isolated loopback fixture
+        working-directory: apps/mac-node
+        shell: bash
+        timeout-minutes: 18
+        run: |
+          export CLAWLINK_E2E="$(mktemp -d)"
+          echo "CLAWLINK_E2E=$CLAWLINK_E2E" >> "$GITHUB_ENV"
           cp Sources/ClawLink/App.swift "$CLAWLINK_E2E/App.swift"
-          trap 'cp "$CLAWLINK_E2E/App.swift" Sources/ClawLink/App.swift; kill "$server" 2>/dev/null || true' EXIT
+          trap 'cp "$CLAWLINK_E2E/App.swift" Sources/ClawLink/App.swift' EXIT
           cp E2E/Run.swift Sources/ClawLink/App.swift
-          swift run -c release ClawLink 2>&1 | tee "$RUNNER_TEMP/clawlink-swift.log"
+          swift build -c release --product ClawLink 2>&1 | tee "$RUNNER_TEMP/clawlink-swift.log"
+          cp "$(swift build -c release --show-bin-path)/ClawLink" "$CLAWLINK_E2E/fixture"
+      - name: Verify transport, revocation and log export
+        working-directory: apps/mac-node
+        shell: bash
+        timeout-minutes: 2
+        run: |
+          node E2E/gateway.cjs & server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          for attempt in {1..100}; do
+            kill -0 "$server"
+            [[ -s "$CLAWLINK_E2E/port" ]] && break
+            sleep 0.1
+          done
+          test -s "$CLAWLINK_E2E/port"
+          "$CLAWLINK_E2E/fixture" 2>&1 | tee "$RUNNER_TEMP/clawlink-swift.log"
           cmp "$CLAWLINK_E2E/history.txt" "$CLAWLINK_E2E/export.txt"
           test "$(cat "$CLAWLINK_E2E/complete")" = 'denied allowed revoked'
       - name: Build for Apple Silicon
