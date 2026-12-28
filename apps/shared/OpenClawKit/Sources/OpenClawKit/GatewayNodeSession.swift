@@ -1631,6 +1631,9 @@ extension GatewayNodeSession {
                 "message": error.message,
             ])
         }
+        if let allowed = response.deliveryAllowed, Task.isCancelled || !allowed() {
+            params = ["id": AnyCodable(request.id), "nodeId": AnyCodable(request.nodeId), "ok": AnyCodable(false)]
+        }
         do {
             try await channel.send(
                 method: "node.invoke.result",

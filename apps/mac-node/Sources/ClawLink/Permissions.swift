@@ -1,4 +1,5 @@
 import Combine
+import Synchronization
 import Foundation
 import OpenClawKit
 
@@ -15,6 +16,26 @@ extension LookupPrompt {
 }
 
 @MainActor final class PermissionGate: ObservableObject {
+    private final class Delivery: Sendable {
+        let revoked = Atomic(false)
+    }
+    private struct PendingDelivery {
+        weak var ticket: Delivery?
+        let id: String
+        let scope: Scope?
+        let override: Bool
+        let fallback: Bool
+    }
+    private var pending: [PendingDelivery] = []
+
+    private func revokeDeliveries(where matches: (PendingDelivery) -> Bool) {
+        pending.removeAll { entry in
+            guard let ticket = entry.ticket else { return true }
+            guard matches(entry) else { return false }
+            ticket.revoked.store(true, ordering: .releasing)
+            return true
+        }
+    }
     enum Mode: String, CaseIterable { case never = "Never", ask = "Ask every time", always = "Always allow" }
     enum Answer { case deny, once, quarterHour, session, always, block }
     struct Grant {
@@ -122,6 +143,11 @@ extension LookupPrompt {
     }
 
     func beginRevocation() {
+        revokeDeliveries { _ in true }
+        stopAdmission()
+    }
+
+    private func stopAdmission() {
         native.beginRevocation()
         permit?.beginRevocation()
     }
@@ -134,7 +160,7 @@ extension LookupPrompt {
     }
 
     private func interrupt() {
-        beginRevocation()
+        stopAdmission()
         // Close admission first. Only the interrupted worker can clear its drain marker.
         if current != nil && (permit?.hasAdmittedProbe == true || native.hasAdmittedFileOperation) {
             drainingRevision = revision
@@ -178,6 +204,7 @@ extension LookupPrompt {
         guard enabled != askForNewCommands else { return }
         commandContext = UUID()
         askForNewCommands = enabled
+        if !enabled { revokeDeliveries { $0.fallback } }
         if !enabled, let scope = activeScope, scope.action == .terminal,
            rules[scope] == nil, !usingOverride { interrupt() }
         save()
@@ -197,6 +224,7 @@ extension LookupPrompt {
     func endAllCommands() {
         commandContext = UUID()
         guard allCommandsUntil != nil else { return }
+        revokeDeliveries { $0.override }
         allCommandsTimer?.cancel(); allCommandsTimer = nil; allCommandsUntil = nil
         if usingOverride { interrupt() }
     }
@@ -222,6 +250,7 @@ extension LookupPrompt {
     }
 
     func configure(_ scope: Scope, _ value: Mode) {
+        revokeDeliveries { $0.scope == scope }
         if scope.action == .terminal { endAllCommands() }
         if activeScope == scope { native.beginRevocation() }
         timers.removeValue(forKey: scope)?.cancel(); temporaryRules[scope] = nil
@@ -252,15 +281,18 @@ extension LookupPrompt {
     }
 
     func cancel(_ id: String) {
+        revokeDeliveries { $0.id == id }
         if current == id { interrupt() }
     }
 
     func select(_ value: Mode) {
+        revokeDeliveries { $0.scope == nil }
         permit?.beginRevocation()
         mode = value; save(); endAllCommands(); invalidate()
     }
     func setBlocked(_ name: String, _ deny: Bool) {
         guard Lookup.valid(name) else { return }
+        revokeDeliveries { $0.scope == nil }
         commandContext = UUID()
         permit?.beginRevocation()
         if deny { blocked.insert(name.lowercased()) } else { blocked.remove(name.lowercased()) }
@@ -333,7 +365,13 @@ extension LookupPrompt {
             guard valid(), now() < cutoff else {
                 return .init(id: request.id, ok: false, payloadJSON: nil)
             }
-            return .init(id: request.id, ok: true, payloadJSON: payload)
+            let ticket = Delivery()
+            pending.removeAll { $0.ticket == nil }
+            let fallback = activeScope.map { $0.action == .terminal && rules[$0] == nil && !usingOverride } ?? false
+            pending.append(.init(ticket: ticket, id: request.id, scope: activeScope, override: usingOverride, fallback: fallback))
+            return BridgeInvokeResponse(id: request.id, ok: true, payloadJSON: payload).checkingDelivery { [now = self.now] in
+                now() < cutoff && !ticket.revoked.load(ordering: .acquiring)
+            }
         }
         if request.command != "system.which" {
             guard let action = LocalAction(request) else { return reply() }
@@ -367,7 +405,10 @@ extension LookupPrompt {
                         commandContext = UUID()
                         rules[scope] = answer == .block ? .never : .always
                         save()
-                        if answer == .block { return reply() }
+                        if answer == .block {
+                            revokeDeliveries { $0.scope == scope }
+                            return reply()
+                        }
                     case .quarterHour, .session:
                         rules[scope] = .ask; save()
                         scheduleGrant(scope, minutes: answer == .session ? nil : 15)

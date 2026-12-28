@@ -32,6 +32,16 @@ public struct BridgeInvokeRequest: Codable, Sendable {
 }
 
 public struct BridgeInvokeResponse: Codable, Sendable {
+    private enum CodingKeys: String, CodingKey { case type, id, ok, payload, payloadJSON, error }
+    // Local admission only; never part of a bridge frame.
+    public private(set) var deliveryAllowed: (@Sendable () -> Bool)? = nil
+
+    public func checkingDelivery(_ check: @escaping @Sendable () -> Bool) -> Self {
+        var copy = self
+        copy.deliveryAllowed = check
+        return copy
+    }
+
     public let type: String
     public let id: String
     public let ok: Bool

@@ -66,8 +66,9 @@ import OpenClawKit
             onInvoke: { request in
                 let result = await gate.invoke(request)
                 if request.id == "check-0" { await gate.select(.always) }
-                if request.id == "check-1" { await gate.select(.never) }
-                if request.id == "check-5" { await gate.configure(Scope(action: .read, folder: path), .never) }
+                if request.id == "check-2" { await gate.select(.never) }
+                if request.id == "check-6" { await gate.configure(Scope(action: .read, folder: path), .never) }
+                if request.id == "check-2" || request.id == "check-6" { precondition(result.ok && result.payloadJSON != nil) }
                 if request.id == "check-8" { await gate.select(.ask) }
                 return result
             }, onInvokeCancel: { id in await prompt.cancel(id, gate: gate) })
@@ -85,7 +86,7 @@ import OpenClawKit
             throw NSError(domain: "ClawLinkFixture", code: 1, userInfo: [NSLocalizedDescriptionKey: "Lookup cancellation did not dismiss the panel cleanly"])
         }
         await session.disconnect()
-        guard try log.latest().reversed().map(\.allowed) == [true, false, true, true, true, false, true, true, false, true],
+        guard try log.latest().reversed().map(\.allowed) == [true, true, true, true, true, true, true, true, false, true],
               !FileManager.default.fileExists(atPath: folder.appending(path: "sample.txt").path) else { throw CocoaError(.fileReadCorruptFile) }
         try await log.export(to: root.appending(path: "export.txt"))
     }

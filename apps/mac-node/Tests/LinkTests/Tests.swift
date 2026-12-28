@@ -334,6 +334,34 @@ final class LinkTests: XCTestCase {
         XCTAssertTrue(miss.ok); XCTAssertEqual(spy.count, 5)
     }
 
+    @MainActor func testDeliveryPermitAfterGateReturn() async throws {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        let spy = Probes()
+        let gate = PermissionGate(log: try makeLog(), store: store, now: { spy.clock.withLock { $0 } },
+                                  native: TestActions(), probe: { _ in spy.hit() })
+        gate.bind(try XCTUnwrap(URL(string: "wss://test.ts.net"))); gate.connection(true)
+        let info = Scope(action: .info)
+        gate.configure(info, .always); gate.select(.always)
+        let native = await gate.invoke(.init(id: "info", command: info.action.rawValue, paramsJSON: "{}"))
+        let independent = try XCTUnwrap(native.deliveryAllowed)
+        for change in ["disable", "cancel", "block", "expiry", "disconnect"] {
+            let result = await gate.invoke(.init(id: change, command: "system.which", paramsJSON: #"{"bins":["ls"]}"#))
+            let check = try XCTUnwrap(result.deliveryAllowed)
+            XCTAssertTrue(check())
+            switch change {
+            case "disable": gate.select(.never); gate.select(.always)
+            case "cancel": gate.cancel(change)
+            case "block": gate.setBlocked("ls", true); gate.setBlocked("ls", false)
+            case "expiry": spy.clock.withLock { $0 += .seconds(15) }
+            default: gate.connection(false); gate.connection(true)
+            }
+            XCTAssertFalse(check(), change)
+            if change == "disable" || change == "cancel" || change == "block" { XCTAssertTrue(independent()) }
+        }
+    }
+
     @MainActor func testExpiryDuringActivityWrite() async throws {
         let suite = UUID().uuidString
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -754,8 +782,12 @@ final class LinkTests: XCTestCase {
         gate.bind(url); gate.connection(true)
         await verify(first, false); XCTAssertEqual(prompt.calls, 0)
         gate.setNewCommandPrompts(true)
-        prompt.answer = .once; await verify(first, true); XCTAssertNil(gate.rules[scope])
+        prompt.answer = .once
+        let held = await gate.invoke(.init(id: "held", command: CommandRequest.route, paramsJSON: first))
+        let canDeliver = try XCTUnwrap(held.deliveryAllowed)
+        XCTAssertTrue(held.ok); XCTAssertTrue(canDeliver()); XCTAssertNil(gate.rules[scope])
         prompt.answer = .block; await verify(first, false)
+        XCTAssertFalse(canDeliver())
         prompt.answer = .always; await verify(second, true)
         gate.bind(url); gate.connection(true)
         await verify(first, false); await verify(second, true); XCTAssertEqual(prompt.calls, 3)
