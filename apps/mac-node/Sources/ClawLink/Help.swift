@@ -137,7 +137,8 @@ private struct GuideTopic {
             "Turn on Ask about new commands. Your administrator also needs to approve runtime commands on the Gateway. Check the server, program, arguments and working folder in each prompt.",
             "Choose Allow once or Deny once for this request. For repeated requests, choose Allow for 15 min, Until disconnect, Always allow or Always deny. Saved rules store the command and folder on this Mac. Use one-time decisions for private text.",
             "Find saved choices under Commands. Choose Never to block a command, Ask every time to review it again, or Forget rule to use the new-command setting. Use Revoke to stop a timer early.",
-            "Approval and execution share up to 14.5 seconds. Successful commands share up to 64 KiB of standard output. A nonzero exit status or larger output counts as a failure. Error output stays private.",
+            "Turning off Ask about new commands dismisses pending requests for new commands. It also asks any new command running under Allow once to stop. Programs can keep running if they ignore the stop request.",
+            "Approval and execution share up to 14.5 seconds. Successful commands share up to 64 KiB of standard output. A nonzero exit status or larger output counts as a failure.",
             "The three built-in checks below also have individual rules. A program can access files and start other programs with your account permissions. Review the command and trust its working folder before approving it."
         ], examples: [
             .init("terminal", "/usr/bin/sw_vers", "Share your macOS version and build."),

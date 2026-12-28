@@ -613,8 +613,17 @@ final class LinkTests: XCTestCase {
         await verify(third, false)
         XCTAssertEqual(prompt.calls, 4)
         gate.setNewCommandPrompts(true)
+        prompt.answer = .once
+        let beforeOnce = backend.calls
+        backend.during = { gate.setNewCommandPrompts(false) }
+        let revoked = await gate.invoke(.init(id: "once", command: CommandRequest.route, paramsJSON: third))
+        XCTAssertEqual(backend.calls, beforeOnce + 1)
+        XCTAssertFalse(revoked.ok); XCTAssertNil(revoked.payloadJSON)
+        XCTAssertEqual(gate.events.first?.outcome, .withheld)
+        await verify(third, false)
+        gate.setNewCommandPrompts(true)
         prompt.answer = .session; await verify(third, true); await verify(third, true)
-        XCTAssertEqual(prompt.calls, 5)
+        XCTAssertEqual(prompt.calls, 6)
         let old = gate.commandContext
         gate.connection(false); gate.connection(true)
         gate.allowAllCommands(minutes: 5, context: old); XCTAssertNil(gate.allCommandsUntil)
