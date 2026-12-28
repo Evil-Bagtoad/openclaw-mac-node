@@ -1469,10 +1469,27 @@ extension GatewayChannelActor {
             connectionGeneration: expectedGeneration)
     }
 
+    func sendInvokeResult(
+        params: [String: AnyCodable],
+        denied: [String: AnyCodable],
+        deliveryAllowed: (@Sendable () -> Bool)?,
+        ifCurrentConnectionGeneration expectedGeneration: UInt64) async throws
+    {
+        guard self.isConnected(connectionGeneration: expectedGeneration) else { throw CancellationError() }
+        try await self.send(
+            method: "node.invoke.result",
+            params: params,
+            connectionGeneration: expectedGeneration,
+            deliveryAllowed: deliveryAllowed,
+            denied: denied)
+    }
+
     private func send(
         method: String,
         params: [String: AnyCodable]?,
-        connectionGeneration: UInt64) async throws
+        connectionGeneration: UInt64,
+        deliveryAllowed: (@Sendable () -> Bool)? = nil,
+        denied: [String: AnyCodable]? = nil) async throws
     {
         try Task.checkCancellation()
         let payload = try self.encodeRequest(method: method, params: params, kind: "send")
@@ -1482,9 +1499,19 @@ extension GatewayChannelActor {
                 code: 5,
                 userInfo: [NSLocalizedDescriptionKey: "gateway socket unavailable"])
         }
+        // Recheck after the actor hop and encoding, immediately before socket admission.
+        try Task.checkCancellation()
+        guard self.connectionGeneration == connectionGeneration else { throw CancellationError() }
+        let data: Data
+        if let deliveryAllowed, !deliveryAllowed() {
+            guard let denied else { throw CancellationError() }
+            data = try self.encodeRequest(method: method, params: denied, kind: "send").data
+        } else {
+            data = payload.data
+        }
         do {
             try Task.checkCancellation()
-            try await task.send(.data(payload.data))
+            try await task.send(.data(data))
         } catch is CancellationError {
             throw CancellationError()
         } catch {

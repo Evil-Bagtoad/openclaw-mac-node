@@ -1631,13 +1631,13 @@ extension GatewayNodeSession {
                 "message": error.message,
             ])
         }
-        if let allowed = response.deliveryAllowed, Task.isCancelled || !allowed() {
-            params = ["id": AnyCodable(request.id), "nodeId": AnyCodable(request.nodeId), "ok": AnyCodable(false)]
-        }
+        let denied = ["id": AnyCodable(request.id), "nodeId": AnyCodable(request.nodeId), "ok": AnyCodable(false)]
+        if let allowed = response.deliveryAllowed, Task.isCancelled || !allowed() { params = denied }
         do {
-            try await channel.send(
-                method: "node.invoke.result",
+            try await channel.sendInvokeResult(
                 params: params,
+                denied: denied,
+                deliveryAllowed: response.deliveryAllowed,
                 ifCurrentConnectionGeneration: socketGeneration)
         } catch {
             self.logger.error(

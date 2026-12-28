@@ -1,6 +1,14 @@
 import AppKit
 import Foundation
 import OpenClawKit
+import Synchronization
+
+private final class SocketCheck: Sendable {
+    let calls = Mutex(0)
+    func allowFirstOnly() -> Bool {
+        calls.withLock { count in count += 1; return count == 1 }
+    }
+}
 
 @MainActor private final class FixturePrompt: LookupPrompt {
     private let panel = ApprovalPanel()
@@ -61,6 +69,7 @@ import OpenClawKit
             caps: ["system"], commands: ["system.which", CommandRequest.route] + Capability.allCases.map(\.rawValue), permissions: [:], clientId: "openclaw-macos",
             clientMode: "node", clientDisplayName: "ClawLink test", deviceIdentityProfile: .node,
             allowStoredDeviceAuth: false, deviceAuthGatewayID: url.absoluteString)
+        let socketCheck = SocketCheck()
         try await session.connect(url: url, connectOptions: options, sessionBox: nil,
             onConnected: { await gate.connection(true) }, onDisconnected: { _ in await gate.connection(false) },
             onInvoke: { request in
@@ -70,6 +79,10 @@ import OpenClawKit
                 if request.id == "check-6" { await gate.configure(Scope(action: .read, folder: path), .never) }
                 if request.id == "check-2" || request.id == "check-6" { precondition(result.ok && result.payloadJSON != nil) }
                 if request.id == "check-8" { await gate.select(.ask) }
+                if request.id == "check-11" {
+                    precondition(result.ok && result.payloadJSON != nil)
+                    return result.checkingDelivery { socketCheck.allowFirstOnly() && result.deliveryAllowed?() == true }
+                }
                 return result
             }, onInvokeCancel: { id in await prompt.cancel(id, gate: gate) })
         let deadline = ContinuousClock.now + .seconds(15)
@@ -86,7 +99,8 @@ import OpenClawKit
             throw NSError(domain: "ClawLinkFixture", code: 1, userInfo: [NSLocalizedDescriptionKey: "Lookup cancellation did not dismiss the panel cleanly"])
         }
         await session.disconnect()
-        guard try log.latest().reversed().map(\.allowed) == [true, true, true, true, true, true, true, true, false, true],
+        guard socketCheck.calls.withLock({ $0 }) == 2,
+              try log.latest().reversed().map(\.allowed) == [true, true, true, true, true, true, true, false, true, true],
               !FileManager.default.fileExists(atPath: folder.appending(path: "sample.txt").path) else { throw CocoaError(.fileReadCorruptFile) }
         try await log.export(to: root.appending(path: "export.txt"))
     }

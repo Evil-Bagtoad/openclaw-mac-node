@@ -18,7 +18,8 @@ server.on('connection', socket => {
     ['clawlink.terminal.fixed', {command: '/usr/bin/uname -m'}, data => assert.match(data.stdout.trim(), /^(arm64|x86_64)$/)],
     lookup,
     ['clawlink.command.run', {executable: '/usr/bin/printf', arguments: ['%s', 'hello world'], directory: '/'},
-      data => assert.equal(data.stdout, 'hello world')]];
+      data => assert.equal(data.stdout, 'hello world')],
+    ['clawlink.system.info', {}]];
   let index = 0;
   let cancelDeadline;
   const request = () => {
