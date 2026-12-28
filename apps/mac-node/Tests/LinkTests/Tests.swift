@@ -763,7 +763,13 @@ final class LinkTests: XCTestCase {
         gate.allowAllCommands(minutes: 5, context: gate.commandContext)
         backend.during = { gate.endAllCommands() }
         await verify(second, true)
-        spy.clock.withLock { $0 += .seconds(901) }
+        let expiry = try XCTUnwrap(gate.temporaryRules[scope]?.end)
+        spy.clock.withLock { $0 = expiry }
+        let previousCalls = prompt.calls
+        prompt.during = { XCTAssertNil(gate.temporaryRules[scope]) }
+        prompt.answer = .once; await verify(first, true)
+        XCTAssertEqual(prompt.calls, previousCalls + 1)
+        XCTAssertEqual(gate.rules[scope], .ask)
         prompt.answer = .deny; await verify(first, false)
         gate.revokeAll(); gate.bind(url); gate.connection(true)
         await verify(first, false); await verify(second, false)

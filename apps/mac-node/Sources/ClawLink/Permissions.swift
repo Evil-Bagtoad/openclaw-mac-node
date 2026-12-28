@@ -311,9 +311,12 @@ extension LookupPrompt {
             activeScope = scope
             let folder = scope.folder.flatMap { folders[$0] }
             guard !scope.action.isFile || folder != nil else { return reply() }
-            let temporary = temporaryRules[scope].flatMap { grant in
-                (grant.end.map { now() < $0 } ?? true) ? grant : nil
+            // A delayed timer for the previous grant must not dismiss a fresh prompt.
+            if let end = temporaryRules[scope]?.end, now() >= end {
+                timers.removeValue(forKey: scope)?.cancel()
+                temporaryRules[scope] = nil
             }
+            let temporary = temporaryRules[scope]
             let fallback: Mode = action.invocation != nil && askForNewCommands ? .ask : .never
             let saved = rules[scope] ?? fallback
             let independent = saved == .always || (temporary != nil && (temporary?.end ?? deadline) >= min(allCommandsUntil ?? deadline, deadline))
