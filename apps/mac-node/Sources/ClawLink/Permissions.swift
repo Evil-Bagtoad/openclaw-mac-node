@@ -154,6 +154,7 @@ extension LookupPrompt {
     }
 
     func setNewCommandPrompts(_ enabled: Bool) {
+        commandContext = UUID()
         askForNewCommands = enabled
         if activeScope?.action == .terminal { interrupt() }
         save()
@@ -171,8 +172,8 @@ extension LookupPrompt {
     }
 
     func endAllCommands() {
-        guard allCommandsUntil != nil else { return }
         commandContext = UUID()
+        guard allCommandsUntil != nil else { return }
         allCommandsTimer?.cancel(); allCommandsTimer = nil; allCommandsUntil = nil
         if usingOverride { interrupt() }
     }
@@ -237,6 +238,7 @@ extension LookupPrompt {
     }
     func setBlocked(_ name: String, _ deny: Bool) {
         guard Lookup.valid(name) else { return }
+        commandContext = UUID()
         permit?.beginRevocation()
         if deny { blocked.insert(name.lowercased()) } else { blocked.remove(name.lowercased()) }
         save(); invalidate()
@@ -245,6 +247,11 @@ extension LookupPrompt {
     func temporary(minutes: Int?, names: Set<String>? = nil) {
         guard online else { return }
         select(names == nil ? .never : .ask)
+        scheduleLookupGrant(minutes: minutes, names: names)
+    }
+
+    private func scheduleLookupGrant(minutes: Int?, names: Set<String>?) {
+        expiry?.cancel(); expiry = nil
         let end = minutes.map { now().advanced(by: .seconds($0 * 60)) }
         grant = Grant(names: names, end: end)
         if let end {
@@ -314,6 +321,7 @@ extension LookupPrompt {
                     case .deny: return reply()
                     case .once: break
                     case .always, .block:
+                        commandContext = UUID()
                         rules[scope] = answer == .block ? .never : .always
                         save()
                         if answer == .block { return reply() }
@@ -362,7 +370,7 @@ extension LookupPrompt {
         let resolved = await Lookup.resolve(names, permit: ticket, probe: probe, afterProbe: afterProbe)
         guard valid(), now() < cutoff else { return reply(outcome: resolved == nil ? .cancelled : .withheld) }
         guard let payload = resolved else { return reply(outcome: .failed) }
-        if extend { temporary(minutes: 15, names: Set(names)) }
+        if extend { scheduleLookupGrant(minutes: 15, names: Set(names)) }
         return reply(payload)
     }
 }

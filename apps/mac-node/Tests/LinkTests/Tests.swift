@@ -495,6 +495,30 @@ final class LinkTests: XCTestCase {
         }
     }
 
+    @MainActor func testPendingAuthenticationAndLookupGrant() async throws {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        let spy = Probes(), prompt = FakePrompt()
+        let gate = PermissionGate(log: try makeLog(), store: store, prompt: prompt, probe: { _ in spy.hit() })
+        gate.bind(try XCTUnwrap(URL(string: "wss://test.ts.net"))); gate.connection(true)
+        let lookup = BridgeInvokeRequest(id: "lookup", command: "system.which", paramsJSON: #"{"bins":["ls"]}"#)
+        gate.select(.always)
+        let pending = gate.commandContext
+        gate.select(.never)
+        gate.allowAllCommands(minutes: 5, context: pending)
+        let denied = await gate.invoke(lookup)
+        XCTAssertFalse(denied.ok); XCTAssertNil(gate.allCommandsUntil); XCTAssertEqual(spy.count, 0)
+        gate.select(.ask); prompt.answer = .quarterHour
+        prompt.during = { gate.allowAllCommands(minutes: 5, context: gate.commandContext) }
+        let allowed = await gate.invoke(lookup)
+        XCTAssertTrue(allowed.ok); XCTAssertNotNil(gate.allCommandsUntil)
+        gate.endAllCommands(); prompt.answer = .deny
+        let covered = await gate.invoke(lookup)
+        XCTAssertTrue(covered.ok); XCTAssertEqual(prompt.calls, 1)
+        gate.connection(false)
+    }
+
     @MainActor func testRuntimeCommandDecisions() async throws {
         let suite = UUID().uuidString
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -540,7 +564,10 @@ final class LinkTests: XCTestCase {
         await verify(first, false); XCTAssertNil(gate.allCommandsUntil)
         let blocked = await gate.invoke(lookup); XCTAssertFalse(blocked.ok)
         await verify(second, true)
-        gate.allowAllCommands(minutes: 30, context: gate.commandContext); gate.endAllCommands()
+        gate.allowAllCommands(minutes: 30, context: gate.commandContext)
+        backend.during = { gate.endAllCommands() }
+        let interrupted = await gate.invoke(.init(id: "stop", command: CommandRequest.route, paramsJSON: first))
+        XCTAssertFalse(interrupted.ok); XCTAssertNil(interrupted.payloadJSON); XCTAssertNil(gate.allCommandsUntil)
         await verify(first, false)
         gate.allowAllCommands(minutes: 60, context: gate.commandContext)
         gate.connection(false); gate.connection(true); await verify(first, false)
