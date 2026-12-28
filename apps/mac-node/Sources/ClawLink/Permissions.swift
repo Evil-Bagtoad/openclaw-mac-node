@@ -45,6 +45,7 @@ extension LookupPrompt {
     private let now: @Sendable () -> ContinuousClock.Instant
     private let probe: @Sendable (String) -> Bool
     private let afterProbe: (@Sendable () async -> Void)?
+    private let afterActivity: @MainActor () -> Void
     private let prompt: any LookupPrompt
     private var permit: LookupPermit?
     private var pairing = UUID().uuidString
@@ -57,8 +58,10 @@ extension LookupPrompt {
     init(log: AccessLog, store: UserDefaults = .standard, now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
          prompt: any LookupPrompt = ApprovalPanel(), native: (any ActionBackend)? = nil,
          afterProbe: (@Sendable () async -> Void)? = nil,
+         afterActivity: @escaping @MainActor () -> Void = {},
          probe: @escaping @Sendable (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }) {
         self.log = log; self.afterProbe = afterProbe
+        self.afterActivity = afterActivity
         self.native = native ?? NativeActions(now: now)
         self.store = store; self.now = now; self.prompt = prompt; self.probe = probe
         refreshLog()
@@ -283,13 +286,16 @@ extension LookupPrompt {
 
     func invoke(_ request: BridgeInvokeRequest) async -> BridgeInvokeResponse {
         let names = Lookup.validated(request)
-        func reply(_ payload: String? = nil, outcome: AccessLog.Outcome = .denied) -> BridgeInvokeResponse {
+        func record(_ outcome: AccessLog.Outcome) {
             let category = request.command == CommandRequest.route ? Capability.terminal : Capability(rawValue: request.command)
             let title = request.command == "system.which" ? "Executable lookup" : (category?.title ?? "Unknown request")
-            let event = AccessLog.Event(time: Date(), outcome: payload == nil ? outcome : .completed, count: names?.count ?? 0, action: title)
+            let event = AccessLog.Event(time: Date(), outcome: outcome, count: names?.count ?? 0, action: title)
             do { try log.append(event); refreshLog() }
             catch { logError = "Saving activity: \(error.localizedDescription)" }
-            return .init(id: request.id, ok: payload != nil, payloadJSON: payload)
+        }
+        func reply(outcome: AccessLog.Outcome = .denied) -> BridgeInvokeResponse {
+            record(outcome)
+            return .init(id: request.id, ok: false, payloadJSON: nil)
         }
         if let end = allCommandsUntil, now() >= end { endAllCommands() }
         guard online, current == nil, drainingRevision == nil, !Task.isCancelled else { return reply() }
@@ -304,6 +310,15 @@ extension LookupPrompt {
         }
         func valid() -> Bool {
             stamp == revision && online && !Task.isCancelled && now() < deadline
+        }
+        func deliver(_ payload: String, until cutoff: ContinuousClock.Instant) -> BridgeInvokeResponse {
+            record(.completed)
+            afterActivity()
+            // Logging can outlast a short grant. Completion is not a delivery receipt.
+            guard valid(), now() < cutoff else {
+                return .init(id: request.id, ok: false, payloadJSON: nil)
+            }
+            return .init(id: request.id, ok: true, payloadJSON: payload)
         }
         if request.command != "system.which" {
             guard let action = LocalAction(request) else { return reply() }
@@ -351,7 +366,7 @@ extension LookupPrompt {
                 let result = try await native.perform(action, folder: folder, deadline: cutoff)
                 guard valid(), now() < cutoff else { return reply(outcome: .withheld) }
                 actionError = nil
-                return reply(result)
+                return deliver(result, until: cutoff)
             } catch ActionCompletion.withheld {
                 return reply(outcome: .withheld)
             } catch {
@@ -384,6 +399,6 @@ extension LookupPrompt {
         guard valid(), now() < cutoff else { return reply(outcome: resolved == nil ? .cancelled : .withheld) }
         guard let payload = resolved else { return reply(outcome: .failed) }
         if extend { scheduleLookupGrant(minutes: 15, names: Set(names)) }
-        return reply(payload)
+        return deliver(payload, until: cutoff)
     }
 }

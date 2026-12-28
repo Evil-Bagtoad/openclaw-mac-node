@@ -31,6 +31,8 @@ Turning off **Ask about new commands** cancels pending first-use prompts and wit
 
 ## Capability controls
 
+ClawLink rechecks the request deadline, grant cutoff, cancellation and permission revision after recording a completed action. Activity records action completion, not receipt by the Gateway. A result that expires during logging stays on the Mac.
+
 ClawLink opts into the fork's OpenClawKit cancellation registry for every invocation. Requests are registered before the next frame is received, so a following cancellation also covers work waiting to start. Changing routes retires requests from the previous connection. Other clients retain the default command-specific behavior.
 
 The result cutoff is the return from the local permission gate. ClawLink also checks the session before returning a response to OpenClawKit, which checks the route and socket generation before sending. Revocation cannot recall a response already handed to the transport or undo a completed action. Revocation immediately closes admission to the next probe or file operation. If an operation is already admitted, ClawLink shows Stopping… and declines requests until the worker returns, even after re-enabling access. The menu remains responsive. Closing handles and removing temporary files still run.

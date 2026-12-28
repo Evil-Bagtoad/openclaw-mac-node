@@ -333,6 +333,28 @@ final class LinkTests: XCTestCase {
         XCTAssertTrue(miss.ok); XCTAssertEqual(spy.count, 5)
     }
 
+    @MainActor func testExpiryDuringActivityWrite() async throws {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        for lookup in [true, false] {
+            let spy = Probes(), backend = TestActions()
+            let gate = PermissionGate(log: try makeLog(), store: store, now: { spy.clock.withLock { $0 } },
+                                      native: backend, afterActivity: { spy.clock.withLock { $0 += .seconds(1) } },
+                                      probe: { _ in spy.hit() })
+            gate.bind(try XCTUnwrap(URL(string: "wss://test.ts.net")), fresh: true); gate.connection(true)
+            let info = Scope(action: .info)
+            if lookup { gate.temporary(minutes: 5) } else { gate.allowTemporarily(info, minutes: 5) }
+            spy.clock.withLock { $0 += .seconds(299) }
+            let response = await gate.invoke(.init(id: "late", command: lookup ? "system.which" : info.action.rawValue,
+                                                   paramsJSON: lookup ? #"{"bins":["ls"]}"# : "{}"))
+            XCTAssertFalse(response.ok); XCTAssertNil(response.payloadJSON)
+            XCTAssertEqual(gate.events.first?.outcome, .completed)
+            XCTAssertEqual(gate.events.count, 1)
+            XCTAssertEqual(lookup ? spy.count : backend.calls, 1)
+        }
+    }
+
     @MainActor func testNativeScopeAndAudit() async throws {
         let suite = UUID().uuidString
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))
