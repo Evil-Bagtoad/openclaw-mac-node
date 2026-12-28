@@ -8,4 +8,14 @@ Temporary Apple Silicon menu bar target for macOS 15+, using the fork's OpenClaw
 4. Use Node access to disconnect or reconnect. Quit closes the connection. Relaunch starts off.
 5. Forget pairing removes the local association; ask the administrator to remove the paired device on the Gateway as well.
 
+## Local permissions
+
+After pairing, choose Executable lookup. New and upgraded installations default to Never. The node still advertises `system.which`; the Mac decides every request locally. Rules apply to the paired gateway, not an individual chat user. They cannot change macOS privacy settings or control other running nodes.
+
+- Ask every time displays the gateway and names. Deny, allow once, or allow just those names for 15 minutes. Unanswered requests time out in under 15 seconds. Concurrent requests are denied.
+- Always allow persists for this pairing. A temporary menu grant replaces the saved setting with Never and allows all unblocked names for 5, 30 or 60 minutes or until disconnected. Disconnect ends every temporary grant. A new grant replaces the previous one.
+- Blocked names are case insensitive and deny the entire batch. This filters requested names, not executable aliases. Editing the list ends temporary access.
+- Revoke all sets Never without unpairing. Each filesystem check shares a lock with revocation. A check already running can finish before revocation takes effect. After that, no new checks may start under the old permission, even after re-enabling. Changes dismiss pending approvals and suppress unfinished results. Results already handed to OpenClawKit may still arrive. Node access off disconnects while retaining saved preferences. Forget pairing clears them.
+- Activity keeps the last 50 decisions in memory (time, outcome, name count only). Clear history removes them.
+
 The ClawLink workflow runs tests on an Intel Mac, then cross-compiles and verifies the Apple Silicon executable. This does not test launch or pairing on the destination Mac. App state is separate from the official client. No automatic updates.

@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import OpenClawKit
 
 struct Invitation: Decodable {
@@ -26,22 +27,49 @@ final class NoRedirect: NSObject, URLSessionTaskDelegate {
                     completionHandler: @escaping @Sendable (URLRequest?) -> Void) { completionHandler(nil) }
 }
 
+final class LookupPermit: Sendable {
+    private let active = Mutex(true)
+    private let deadline: ContinuousClock.Instant
+    private let now: @Sendable () -> ContinuousClock.Instant
+    init(until deadline: ContinuousClock.Instant, now: @escaping @Sendable () -> ContinuousClock.Instant) {
+        self.deadline = deadline; self.now = now
+    }
+    func revoke() { active.withLock { $0 = false } }
+    func check(_ path: String, using probe: @Sendable (String) -> Bool) -> Bool? {
+        // Never release the lock between permission check and filesystem access.
+        active.withLock { allowed in
+            guard allowed, !Task.isCancelled, now() < deadline else { return nil }
+            return probe(path)
+        }
+    }
+}
+
 enum Lookup {
     struct Query: Decodable { let bins: [String] }
-    static func reply(_ req: BridgeInvokeRequest) -> BridgeInvokeResponse {
-        guard req.command == "system.which", let raw = req.paramsJSON,
+    static func valid(_ name: String) -> Bool {
+        name != "." && name != ".." && name.wholeMatch(of: /[A-Za-z0-9_+.\-]{1,100}/) != nil
+    }
+
+    static func validated(_ req: BridgeInvokeRequest) -> [String]? {
+        guard req.command == "system.which", let raw = req.paramsJSON, raw.utf8.count <= 65536,
               let query = try? JSONDecoder().decode(Query.self, from: Data(raw.utf8)),
-              (1...64).contains(query.bins.count) else { return .init(id: req.id, ok: false) }
+              (1...64).contains(query.bins.count), query.bins.allSatisfy(valid) else { return nil }
+        return Set(query.bins).sorted()
+    }
+
+    @concurrent static func resolve(_ names: [String], permit: LookupPermit,
+                                    probe: @Sendable (String) -> Bool,
+                                    afterProbe: (@Sendable () async -> Void)? = nil) async -> String? {
         var bins = [String:String]()
-        for bin in query.bins {
-            guard bin.range(of: "^[A-Za-z0-9_+.-]{1,100}$", options: .regularExpression) != nil,
-                  bin != ".", bin != ".." else { return .init(id: req.id, ok: false) }
+        for bin in names {
             for base in ["/opt/homebrew/bin/", "/usr/local/bin/", "/usr/bin/", "/bin/"] {
                 let path = base + bin
-                if FileManager.default.isExecutableFile(atPath: path) { bins[bin] = path; break }
+                guard let found = permit.check(path, using: probe) else { return nil }
+                await afterProbe?()
+                if found { bins[bin] = path; break }
             }
         }
-        guard let data = try? JSONEncoder().encode(["bins": bins]) else { return .init(id: req.id, ok: false) }
-        return .init(id: req.id, ok: true, payloadJSON: String(decoding: data, as: UTF8.self))
+        guard let data = try? JSONEncoder().encode(["bins": bins]) else { return nil }
+        return String(decoding: data, as: UTF8.self)
     }
 }

@@ -23,12 +23,13 @@ struct ClawLinkApp: App {
                         if value { model.start(nil) } else { model.stop() }
                     })).toggleStyle(.switch)
                 }
+                if model.endpoint != nil { PermissionView(gate: model.gate) }
                 HStack {
                     if model.endpoint != nil { Button("Forget pairing") { model.forget() } }
                     Spacer()
                     Button("Quit") { NSApplication.shared.terminate(nil) }
                 }
-            }.frame(width: 286).padding(18)
+            }.frame(width: 338).padding(18)
         }.menuBarExtraStyle(.window)
     }
 }
@@ -43,8 +44,10 @@ struct ClawLinkApp: App {
     private var task: Task<Void, Never>?
     private var generation = 0
     private let prepared: Bool
+    let gate = PermissionGate()
 
     init() {
+        if let endpoint { gate.bind(endpoint) }
         let dir = URL.applicationSupportDirectory.appending(path: "ClawLink")
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
@@ -54,6 +57,7 @@ struct ClawLinkApp: App {
     }
 
     func stop() {
+        gate.connection(false)
         generation += 1
         active = false; online = false; status = "Off"
         task?.cancel(); task = nil
@@ -63,6 +67,7 @@ struct ClawLinkApp: App {
 
     func forget() {
         stop()
+        gate.forget()
         if prepared, let url = endpoint, let id = DeviceIdentityStore.loadOrCreatePersisted(profile: .node) {
             DeviceAuthStore.clearToken(deviceId: id.deviceId, role: "node", gatewayID: url.absoluteString, profile: .node)
         }
@@ -73,6 +78,7 @@ struct ClawLinkApp: App {
 
     func update(_ epoch: Int, connected: Bool) {
         guard generation == epoch, active else { return }
+        gate.connection(connected)
         online = connected
         status = connected ? "Connected" : "Disconnected · Check Tailscale"
     }
@@ -103,6 +109,7 @@ struct ClawLinkApp: App {
                 }
                 guard let url = target, url.scheme == "wss", url.host?.hasSuffix(".ts.net") == true else { throw URLError(.badURL) }
                 try Task.checkCancellation()
+                if link != nil { gate.bind(url, fresh: true) }
                 let options = GatewayConnectOptions(role: "node", scopes: [], scopesAreExplicit: true,
                     caps: ["system"], commands: ["system.which"], permissions: [:], clientId: "openclaw-macos",
                     clientMode: "node", clientDisplayName: "ClawLink Mac", deviceIdentityProfile: .node,
@@ -111,9 +118,9 @@ struct ClawLinkApp: App {
                     onConnected: { [weak self] in await self?.update(epoch, connected: true) },
                     onDisconnected: { [weak self] _ in await self?.update(epoch, connected: false) },
                     onInvoke: { [weak self] req in
-                        guard await self?.generation == epoch else { return .init(id: req.id, ok: false) }
-                        return Lookup.reply(req)
-                    })
+                        guard let self else { return .init(id: req.id, ok: false) }
+                        return await self.invoke(req, epoch: epoch)
+                    }, onInvokeCancel: { [weak self] id in await self?.cancel(id, epoch: epoch) })
                 guard generation == epoch else { await session.disconnect(); return }
                 endpoint = url; UserDefaults.standard.set(url, forKey: "endpoint")
             } catch {
@@ -122,5 +129,14 @@ struct ClawLinkApp: App {
                 status = link == nil ? "Offline. Check Tailscale or pair again." : "Pairing failed. Check Tailscale and use a fresh invite."
             }
         }
+    }
+
+    private func invoke(_ request: BridgeInvokeRequest, epoch: Int) async -> BridgeInvokeResponse {
+        guard generation == epoch, active, online else { return .init(id: request.id, ok: false) }
+        return await gate.invoke(request)
+    }
+
+    private func cancel(_ id: String, epoch: Int) {
+        if generation == epoch { gate.cancel(id) }
     }
 }

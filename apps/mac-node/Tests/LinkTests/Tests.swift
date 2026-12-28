@@ -1,6 +1,28 @@
 import XCTest
+import Synchronization
 import OpenClawKit
 @testable import ClawLink
+
+private final class Probes: Sendable {
+    let clock = Mutex(ContinuousClock.now)
+    let calls = Mutex(0)
+    var count: Int { calls.withLock { $0 } }
+    func hit() -> Bool { calls.withLock { $0 += 1 }; return true }
+}
+
+@MainActor private final class FakePrompt: LookupPrompt {
+    var answer = PermissionGate.Answer.deny
+    var during: (() async -> Void)?
+    var dismissed = false
+    var calls = 0
+    func ask(_ origin: String, _ names: [String], until deadline: ContinuousClock.Instant) async -> PermissionGate.Answer {
+        calls += 1
+        let action = during; during = nil
+        await action?()
+        return answer
+    }
+    func dismiss() { dismissed = true }
+}
 
 final class LinkTests: XCTestCase {
     func testOrigin() throws {
@@ -13,9 +35,119 @@ final class LinkTests: XCTestCase {
             XCTAssertEqual(Invitation(url: url, bootstrapToken: "fixture").matches(link), host == "mac.example.ts.net:8443")
         }
     }
-    func testLookupOnly() {
-        XCTAssertFalse(Lookup.reply(.init(id: "1", command: "system.run")).ok)
-        XCTAssertFalse(Lookup.reply(.init(id: "1", command: "system.which", paramsJSON: #"{"bins":["../test"]}"#)).ok)
-        XCTAssertTrue(Lookup.reply(.init(id: "1", command: "system.which", paramsJSON: #"{"bins":["ls"]}"#)).ok)
+    func testLookupOnly() async {
+        XCTAssertNil(Lookup.validated(.init(id: "1", command: "system.run")))
+        XCTAssertNil(Lookup.validated(.init(id: "1", command: "system.which", paramsJSON: #"{"bins":["../test"]}"#)))
+        let permit = LookupPermit(until: .now.advanced(by: .seconds(5)), now: { .now })
+        let result = await Lookup.resolve(["ls"], permit: permit, probe: { FileManager.default.isExecutableFile(atPath: $0) })
+        XCTAssertTrue(result?.contains("ls") == true)
+    }
+
+    @MainActor func testLocalPolicy() async throws {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        let url = try XCTUnwrap(URL(string: "wss://test.ts.net"))
+        let request = BridgeInvokeRequest(id: "1", command: "system.which", paramsJSON: #"{"bins":["ls","git"]}"#)
+        let spy = Probes()
+        let gate = PermissionGate(store: store, now: { spy.clock.withLock { $0 } }, probe: { _ in spy.hit() })
+        gate.bind(url); gate.connection(true)
+        func check(_ expected: Bool, line: UInt = #line) async {
+            let before = spy.count
+            let response = await gate.invoke(request)
+            XCTAssertEqual(spy.count - before, expected ? 2 : 0, line: line)
+            XCTAssertEqual(response.ok, expected, line: line)
+            if !expected { XCTAssertNil(response.payloadJSON, line: line) }
+        }
+        await check(false)
+        gate.temporary(minutes: 5); await check(true)
+        spy.clock.withLock { $0 = $0.advanced(by: .seconds(300)) }; await check(false)
+        gate.temporary(minutes: nil); gate.connection(false); gate.connection(true); await check(false)
+        gate.select(.always); await check(true)
+        gate.connection(false); await check(false); gate.connection(true)
+        gate.setBlocked("Git", true); await check(false)
+        gate.bind(url); gate.connection(true); await check(false)
+        gate.setBlocked("git", false); await check(true)
+        gate.bind(url, fresh: true); gate.connection(true); await check(false)
+        gate.forget(); XCTAssertTrue(gate.events.isEmpty)
+    }
+
+    @MainActor func testRevocationDuringLookup() async throws {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        let url = try XCTUnwrap(URL(string: "wss://test.ts.net"))
+        let request = BridgeInvokeRequest(id: "1", command: "system.which", paramsJSON: #"{"bins":["git","ls"]}"#)
+        for change in ["disable", "reenable", "disconnect", "block", "cancel", "forget", "expire"] {
+            let spy = Probes()
+            let (started, signal) = AsyncStream<Void>.makeStream()
+            let (release, resume) = AsyncStream<Void>.makeStream()
+            let gate = PermissionGate(store: store, now: { spy.clock.withLock { $0 } }, afterProbe: {
+                if spy.count == 1 { signal.finish(); for await _ in release {} }
+            }, probe: { _ in spy.hit() })
+            gate.bind(url, fresh: true); gate.connection(true); gate.select(.always)
+            if change == "expire" {
+                gate.temporary(minutes: 5)
+                spy.clock.withLock { $0 = $0.advanced(by: .seconds(299)) }
+            }
+            let task = Task {
+                defer { signal.finish() }
+                return await gate.invoke(request)
+            }
+            for await _ in started {}
+            switch change {
+            case "disable": gate.select(.never)
+            case "reenable": gate.select(.never); gate.select(.always)
+            case "disconnect": gate.connection(false); gate.connection(true)
+            case "block": gate.setBlocked("ls", true)
+            case "cancel": gate.cancel(request.id)
+            case "forget": gate.forget()
+            case "expire": spy.clock.withLock { $0 = $0.advanced(by: .seconds(1)) }
+            default: XCTFail(change)
+            }
+            resume.finish()
+            let result = await task.value
+            XCTAssertEqual(spy.count, 1, change)
+            XCTAssertFalse(result.ok, change); XCTAssertNil(result.payloadJSON, change)
+            if change == "reenable" {
+                let fresh = await gate.invoke(request)
+                XCTAssertTrue(fresh.ok); XCTAssertEqual(spy.count, 3)
+            }
+        }
+    }
+
+    @MainActor func testApprovalScopeAndLateAnswers() async throws {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        let spy = Probes(), prompt = FakePrompt()
+        let gate = PermissionGate(store: store, prompt: prompt, probe: { _ in spy.hit() })
+        gate.bind(try XCTUnwrap(URL(string: "wss://test.ts.net")))
+        let request = BridgeInvokeRequest(id: "1", command: "system.which", paramsJSON: #"{"bins":["ls"]}"#)
+        let other = BridgeInvokeRequest(id: "2", command: "system.which", paramsJSON: #"{"bins":["git"]}"#)
+        prompt.answer = .quarterHour
+        let actions: [() -> Void] = [{ gate.select(.never) }, { gate.connection(false) }, { gate.cancel("1") }]
+        for action in actions {
+            gate.connection(true); gate.select(.ask); prompt.dismissed = false
+            prompt.during = {
+                let concurrent = await gate.invoke(other)
+                XCTAssertFalse(concurrent.ok)
+                action()
+            }
+            let late = await gate.invoke(request)
+            XCTAssertTrue(prompt.dismissed); XCTAssertFalse(late.ok); XCTAssertNil(late.payloadJSON)
+            XCTAssertNil(gate.grant); XCTAssertEqual(spy.count, 0)
+        }
+        prompt.answer = .once
+        let once = await gate.invoke(request)
+        XCTAssertTrue(once.ok); XCTAssertNil(gate.grant)
+        prompt.answer = .quarterHour
+        let grant = await gate.invoke(request)
+        XCTAssertTrue(grant.ok); XCTAssertEqual(prompt.calls, 5)
+        prompt.answer = .deny
+        let repeatLookup = await gate.invoke(request)
+        XCTAssertTrue(repeatLookup.ok); XCTAssertEqual(prompt.calls, 5)
+        let unrelated = await gate.invoke(other)
+        XCTAssertFalse(unrelated.ok); XCTAssertEqual(prompt.calls, 6); XCTAssertEqual(spy.count, 3)
     }
 }
