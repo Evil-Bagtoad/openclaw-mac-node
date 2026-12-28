@@ -79,7 +79,7 @@ struct LocalAction {
             if keys == ["key"], let key = fields["key"], Self.keys.keys.contains(key) {
                 description = "Press \(key) in the front application"
             } else if keys == ["x", "y"], let x = Int(fields["x"] ?? ""), let y = Int(fields["y"] ?? ""),
-                      (0...32768).contains(x), (0...32768).contains(y) {
+                      (0...32768).contains(x), (41...32768).contains(y) {
                 description = "Click the main display at (\(x), \(y))"
             } else { return nil }
         }

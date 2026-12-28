@@ -6,6 +6,7 @@ import OpenClawKit
 private final class Probes: Sendable {
     let clock = Mutex(ContinuousClock.now)
     let calls = Mutex(0)
+    let finished = Mutex(false)
     var count: Int { calls.withLock { $0 } }
     func hit() -> Bool { calls.withLock { $0 += 1 }; return true }
 }
@@ -26,6 +27,8 @@ private final class Probes: Sendable {
 
 @MainActor private final class TestActions: ActionBackend {
     var during: (() -> Void)?
+    var suspend: (() async -> Void)?
+    var withheld = false
     var fail = false
     var stops = 0
     var calls = 0
@@ -33,6 +36,8 @@ private final class Probes: Sendable {
     func perform(_ action: LocalAction, folder: SelectedFolder?, deadline: ContinuousClock.Instant) async throws -> String {
         calls += 1
         let work = during; during = nil; work?()
+        await suspend?()
+        if withheld { throw ActionCompletion.withheld }
         if fail { throw POSIXError(.EIO) }
         return "{}"
     }
@@ -182,6 +187,7 @@ final class LinkTests: XCTestCase {
             if spy.count == 1 {
                 signal.finish()
                 if release.wait(timeout: .now() + 3) == .timedOut { XCTFail("Probe release timed out") }
+                spy.finished.withLock { $0 = true }
             }
             return false
         })
@@ -189,8 +195,13 @@ final class LinkTests: XCTestCase {
         let request = BridgeInvokeRequest(id: "1", command: "system.which", paramsJSON: #"{"bins":["ls"]}"#)
         let work = Task { defer { signal.finish() }; return await gate.invoke(request) }
         for await _ in started {}
-        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(100)) { release.signal() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(100)) {
+            let policy = UserDefaults(suiteName: suite)?.dictionary(forKey: "ClawLink.lookup.v1")
+            XCTAssertEqual(policy?["mode"] as? String, "Never")
+            release.signal()
+        }
         gate.select(.never)
+        XCTAssertTrue(spy.finished.withLock { $0 })
         let result = await work.value
         XCTAssertNil(result.payloadJSON); XCTAssertFalse(result.ok); XCTAssertEqual(spy.count, 1)
         gate.select(.always)
@@ -284,6 +295,67 @@ final class LinkTests: XCTestCase {
         XCTAssertFalse(unrelated.ok); XCTAssertEqual(prompt.calls, 6); XCTAssertEqual(spy.count, 3)
     }
 
+    @MainActor func testIndependentExpiryAndCancellation() async throws {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        let spy = Probes(), prompt = FakePrompt(), backend = TestActions()
+        let gate = PermissionGate(log: try makeLog(), store: store, now: { spy.clock.withLock { $0 } }, prompt: prompt, native: backend, probe: { _ in spy.hit() })
+        let url = try XCTUnwrap(URL(string: "wss://test.ts.net"))
+        gate.bind(url); gate.connection(true)
+        gate.temporary(minutes: 15, names: ["ls"])
+        spy.clock.withLock { $0 = $0.advanced(by: .seconds(899)) }
+        prompt.answer = .once
+        prompt.during = {
+            spy.clock.withLock { $0 = $0.advanced(by: .seconds(1)) }
+            gate.expireLookupGrant()
+        }
+        let other = await gate.invoke(.init(id: "other", command: "system.which", paramsJSON: #"{"bins":["git"]}"#))
+        XCTAssertTrue(other.ok); XCTAssertNil(gate.grant); XCTAssertEqual(spy.count, 1)
+        prompt.answer = .deny
+        let expired = await gate.invoke(.init(id: "old", command: "system.which", paramsJSON: #"{"bins":["ls"]}"#))
+        XCTAssertFalse(expired.ok); XCTAssertEqual(spy.count, 1)
+        let info = Scope(action: .info)
+        gate.configure(info, .always); gate.bind(url); gate.connection(true)
+        XCTAssertEqual(gate.rules[info], .always)
+        let request = BridgeInvokeRequest(id: "info", command: info.action.rawValue, paramsJSON: "{}")
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        let (release, resume) = AsyncStream<Void>.makeStream()
+        backend.suspend = { signal.finish(); for await _ in release {} }
+        let work = Task { defer { signal.finish() }; return await gate.invoke(request) }
+        for await _ in started {}
+        gate.configure(info, .never); resume.finish()
+        let result = await work.value
+        XCTAssertNil(result.payloadJSON); XCTAssertEqual(gate.events.first?.outcome, .withheld)
+        backend.suspend = nil; backend.withheld = true; gate.configure(info, .always)
+        let withheld = await gate.invoke(request)
+        XCTAssertFalse(withheld.ok); XCTAssertEqual(gate.events.first?.outcome, .withheld)
+        backend.withheld = false; backend.fail = true
+        _ = await gate.invoke(request); XCTAssertNotNil(gate.actionError)
+        backend.fail = false
+        _ = await gate.invoke(request); XCTAssertNil(gate.actionError)
+    }
+
+    @MainActor func testFileDeadlineBeforeCommit() throws {
+        let folder = try SelectedFolder(makeLog().file.deletingLastPathComponent())
+        let file = URL(fileURLWithPath: folder.path).appending(path: "sample.txt")
+        try "original".write(to: file, atomically: true, encoding: .utf8)
+        for capability in [Capability.write, .delete, .read] {
+            var fields = ["folder": folder.path, "name": "sample.txt"]
+            if capability == .write { fields["text"] = "replacement" }
+            let params = String(decoding: try JSONEncoder().encode(fields), as: UTF8.self)
+            let action = try XCTUnwrap(LocalAction(.init(id: "test", command: capability.rawValue, paramsJSON: params)))
+            var checks = 0
+            XCTAssertThrowsError(try folder.perform(action) {
+                checks += 1
+                if checks == 5 { throw CancellationError() }
+            }) { XCTAssertTrue($0 is CancellationError) }
+            XCTAssertEqual(checks, 5)
+            XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "original")
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["sample.txt"])
+        }
+    }
+
     @MainActor func testFeatureIsolation() async throws {
         let suite = UUID().uuidString
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -308,13 +380,24 @@ final class LinkTests: XCTestCase {
         XCTAssertEqual(prompt.calls, 0)
         prompt.answer = .once
         try await verify(.terminal, ["command": "/usr/bin/uname -m"], true)
+        let backend = TestActions()
+        let isolated = PermissionGate(log: log, store: store, prompt: prompt, native: backend)
+        isolated.bind(try XCTUnwrap(URL(string: "wss://test.ts.net"))); isolated.connection(true)
+        isolated.configure(Scope(action: .input), .ask)
+        isolated.configure(Scope(action: .microphone), .ask)
+        let previous = prompt.calls
+        _ = await isolated.invoke(.init(id: "click", command: Capability.input.rawValue, paramsJSON: #"{"x":"100","y":"40"}"#))
+        _ = await isolated.invoke(.init(id: "short", command: Capability.microphone.rawValue, paramsJSON: "{}", timeoutMs: 3500))
+        XCTAssertEqual(prompt.calls, previous)
         for action in [Capability.camera, .microphone, .screen, .clipboard, .input, .notify] {
             let scope = Scope(action: action)
-            gate.configure(scope, .ask)
+            isolated.configure(scope, .ask)
             let before = prompt.calls
-            prompt.during = { gate.configure(scope, .never) }
+            prompt.during = { isolated.configure(scope, .never) }
             let fields = action == .input ? ["key": "up"] : (action == .notify ? ["title": "Hello", "body": "World"] : [:])
-            try await verify(action, fields, false)
+            let params = String(decoding: try JSONEncoder().encode(fields), as: UTF8.self)
+            let response = await isolated.invoke(.init(id: "revoked", command: action.rawValue, paramsJSON: params))
+            XCTAssertFalse(response.ok); XCTAssertNil(response.payloadJSON); XCTAssertEqual(backend.calls, 0)
             XCTAssertEqual(prompt.calls, before + 1)
         }
         let directory = log.file.deletingLastPathComponent().appending(path: "Selected")

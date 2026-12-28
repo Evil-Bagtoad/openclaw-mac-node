@@ -19,12 +19,15 @@ After pairing, choose Executable lookup. New and upgraded installations default 
 
 ## Capability controls
 
-Each action starts at Never. The paired gateway also needs independent approval for advertised commands. A gateway administrator must explicitly support each `clawlink.*` command before it is usable. macOS separately controls access to devices, screen recording, accessibility and notifications.
+The result cutoff is the return from the local permission gate. Revocation suppresses pending results there; it cannot recall a response already handed to the transport or undo a completed action.
+
+Each action starts at Never. The Gateway checks its command policy and the node's effective commands before routing a request. `system.which` requires desktop approval; `system.notify` is in the macOS defaults, subject to Gateway policy. The ten `clawlink.*` commands are custom and absent from those defaults. Advertising a command does not grant access. The loopback fixture tests node behavior, not live Gateway authorization. macOS separately controls access to devices, screen recording, accessibility and notifications.
 
 - System information (`clawlink.system.info`) shares macOS version and processor count. Notifications (`system.notify`) accept a title and body. Choose Ask, a timed grant, until disconnect, or Always.
 - Add folder selects a directory for this app session. Choose read, write and delete separately. `clawlink.file.read`, `.write` and `.delete` take an exact folder path and direct child name. Read supports UTF-8 text up to 64 KiB. Write creates or replaces the file with `text`. Delete permanently removes the selected file. Write and delete require local approval for each request.
 - `clawlink.terminal.fixed` requires individual approval of `/usr/bin/uptime`, `/usr/bin/sw_vers` or `/usr/bin/uname -m` in `command`.
 - Use the shield beside a capability to request the corresponding macOS permission locally. Each screen snapshot (`clawlink.screen.snapshot`), camera photo (`clawlink.camera.snap`), three-second microphone clip (`clawlink.microphone.clip`) and clipboard text read (`clawlink.clipboard.read`) requires a fresh confirmation. Mouse and keyboard (`clawlink.input`) separately accepts a single click at main-display `x`, `y` or a single arrow `key` after confirmation. All parameters are strings. Use `{}` for actions without parameters.
+- Clicks must be inside the main display with `y` greater than 40. Microphone prompts close 3.25 seconds before the action deadline to leave time to record.
 - Review the full destination and contents before approving changes. Revoking stops further access; completed actions persist.
 
 ## Activity and export

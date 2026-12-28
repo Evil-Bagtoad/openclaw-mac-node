@@ -35,8 +35,11 @@ final class LookupPermit: Sendable {
     init(until deadline: ContinuousClock.Instant, now: @escaping @Sendable () -> ContinuousClock.Instant) {
         self.deadline = deadline; self.now = now
     }
-    func revoke() {
+    func beginRevocation() {
         revoking.store(true, ordering: .releasing)
+    }
+    func revoke() {
+        beginRevocation()
         active.withLock { $0 = false }
     }
     func check(_ path: String, using probe: @Sendable (String) -> Bool) -> Bool? {

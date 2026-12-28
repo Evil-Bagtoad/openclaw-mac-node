@@ -90,9 +90,10 @@ extension LookupPrompt {
     }
 
     func forget() {
+        permit?.beginRevocation()
+        store.removeObject(forKey: key); store.removeObject(forKey: key + ".id")
         connection(false); origin = ""; mode = .never; blocked = []
         rules = [:]; folders = [:]
-        store.removeObject(forKey: key); store.removeObject(forKey: key + ".id")
     }
 
     private func interrupt() {
@@ -117,7 +118,9 @@ extension LookupPrompt {
     }
 
     func revokeAll() {
-        endSessions(); invalidate(global: true); rules = [:]; folders = [:]; mode = .never; save()
+        permit?.beginRevocation()
+        rules = [:]; mode = .never; save()
+        endSessions(); invalidate(global: true); folders = [:]
     }
 
     func addFolder(_ url: URL) throws {
@@ -158,12 +161,15 @@ extension LookupPrompt {
         if current == id { interrupt() }
     }
 
-    func select(_ value: Mode) { invalidate(); mode = value; save() }
+    func select(_ value: Mode) {
+        permit?.beginRevocation()
+        mode = value; save(); invalidate()
+    }
     func setBlocked(_ name: String, _ deny: Bool) {
         guard Lookup.valid(name) else { return }
-        invalidate()
+        permit?.beginRevocation()
         if deny { blocked.insert(name.lowercased()) } else { blocked.remove(name.lowercased()) }
-        save()
+        save(); invalidate()
     }
 
     func temporary(minutes: Int?, names: Set<String>? = nil) {
@@ -175,9 +181,15 @@ extension LookupPrompt {
             expiry = Task { [weak self] in
                 do { try await Task.sleep(until: end, clock: .continuous) } catch { return }
                 guard !Task.isCancelled else { return }
-                self?.invalidate()
+                self?.expireLookupGrant()
             }
         }
+    }
+
+    // Each covered request already enforces its own cutoff at every probe and before delivery.
+    func expireLookupGrant() {
+        guard let end = grant?.end, now() >= end else { return }
+        grant = nil; expiry = nil
     }
 
     func refreshLog() {
@@ -214,8 +226,10 @@ extension LookupPrompt {
             let temporary = temporaryRules[scope]
             let cutoff = min(temporary?.end ?? deadline, deadline)
             if rule == .ask {
-                let answer = await prompt.ask(origin, [action.description], until: deadline, action: scope.action)
-                guard answer == .once, valid() else { return reply() }
+                let approvalEnd = scope.action == .microphone ? cutoff - .milliseconds(3250) : cutoff
+                guard now() < approvalEnd else { return reply() }
+                let answer = await prompt.ask(origin, [action.description], until: approvalEnd, action: scope.action)
+                guard answer == .once, valid(), now() < approvalEnd else { return reply() }
             } else {
                 guard !scope.action.requiresConfirmation, rule == .always || temporary != nil else { return reply() }
             }
@@ -223,7 +237,10 @@ extension LookupPrompt {
             do {
                 let result = try await native.perform(action, folder: folder, deadline: cutoff)
                 guard valid(), now() < cutoff else { return reply(outcome: .withheld) }
+                actionError = nil
                 return reply(result)
+            } catch ActionCompletion.withheld {
+                return reply(outcome: .withheld)
             } catch {
                 if !valid() || now() >= cutoff || error is CancellationError { return reply(outcome: .cancelled) }
                 actionError = "\(scope.action.title): \(error.localizedDescription)"

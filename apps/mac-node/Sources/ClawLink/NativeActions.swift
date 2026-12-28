@@ -16,6 +16,8 @@ private final class PhotoReceiver: NSObject, AVCapturePhotoCaptureDelegate {
     }
 }
 
+enum ActionCompletion: Error { case withheld }
+
 @MainActor protocol ActionBackend {
     func stop()
     func perform(_ action: LocalAction, folder: SelectedFolder?, deadline: ContinuousClock.Instant) async throws -> String
@@ -44,8 +46,11 @@ private final class PhotoReceiver: NSObject, AVCapturePhotoCaptureDelegate {
 
     func perform(_ action: LocalAction, folder: SelectedFolder?, deadline: ContinuousClock.Instant) async throws -> String {
         let stamp = generation
-        func check() throws {
-            guard stamp == generation, now() < deadline, !Task.isCancelled else { throw CancellationError() }
+        func check(completed: Bool = false) throws {
+            guard stamp == generation, now() < deadline, !Task.isCancelled else {
+                if completed { throw ActionCompletion.withheld }
+                throw CancellationError()
+            }
         }
         let timeout = Task { [weak self] in
             do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
@@ -59,7 +64,7 @@ private final class PhotoReceiver: NSObject, AVCapturePhotoCaptureDelegate {
             return try encode(["macOS": system.operatingSystemVersionString, "processors": String(system.processorCount)])
         case .read, .write, .delete:
             guard let folder else { throw POSIXError(.EPERM) }
-            return try folder.perform(action)
+            return try folder.perform(action) { try check() }
         case .terminal:
             guard let command = action.fields["command"], LocalAction.commands.contains(command) else { throw POSIXError(.EINVAL) }
             let words = command.components(separatedBy: " ")
@@ -69,8 +74,15 @@ private final class PhotoReceiver: NSObject, AVCapturePhotoCaptureDelegate {
             process.standardOutput = pipe; process.standardError = FileHandle.nullDevice
             try process.run()
             cleanup = { if process.isRunning { process.terminate() } }
-            while process.isRunning { try await Task.sleep(for: .milliseconds(25)); try check() }
-            try check()
+            while process.isRunning {
+                try check()
+                do { try await Task.sleep(for: .milliseconds(25)) }
+                catch {
+                    if !process.isRunning && process.terminationStatus == 0 { throw ActionCompletion.withheld }
+                    throw error
+                }
+            }
+            try check(completed: process.terminationStatus == 0)
             guard process.terminationStatus == 0 else { throw POSIXError(.EIO) }
             let bytes = try pipe.fileHandleForReading.readToEnd() ?? Data()
             return try encode(["stdout": String(decoding: bytes, as: UTF8.self)])
@@ -96,7 +108,7 @@ private final class PhotoReceiver: NSObject, AVCapturePhotoCaptureDelegate {
             let config = SCStreamConfiguration()
             config.width = min(1280, display.width); config.height = config.width * display.height / max(1, display.width)
             let snapshot = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-            try check(); return try image(snapshot)
+            try check(completed: true); return try image(snapshot)
         case .input:
             guard AXIsProcessTrusted(), NSWorkspace.shared.frontmostApplication?.processIdentifier != ProcessInfo.processInfo.processIdentifier else { throw POSIXError(.EPERM) }
             if let key = action.fields["key"], let code = LocalAction.keys[key] {
@@ -121,9 +133,15 @@ private final class PhotoReceiver: NSObject, AVCapturePhotoCaptureDelegate {
             let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString + ".m4a")
             let recorder = try AVAudioRecorder(url: url, settings: [AVFormatIDKey: kAudioFormatMPEG4AAC,
                 AVSampleRateKey: 22050, AVNumberOfChannelsKey: 1])
-            cleanup = { recorder.stop(); recorder.deleteRecording() }
+            var finished = false
+            cleanup = { finished = !recorder.isRecording; recorder.stop(); recorder.deleteRecording() }
             guard recorder.record(forDuration: 3) else { throw POSIXError(.EIO) }
-            try await Task.sleep(for: .seconds(3)); try check(); recorder.stop()
+            do { try await Task.sleep(for: .seconds(3)) }
+            catch {
+                if finished || (generation == stamp && !recorder.isRecording) { throw ActionCompletion.withheld }
+                throw error
+            }
+            try check(completed: finished || (generation == stamp && !recorder.isRecording)); recorder.stop()
             let data = try Data(contentsOf: url)
             guard !data.isEmpty else { throw POSIXError(.EIO) }
             return try encode(["format": "m4a", "base64": data.base64EncodedString()])
@@ -144,7 +162,7 @@ private final class PhotoReceiver: NSObject, AVCapturePhotoCaptureDelegate {
             camera.output.capturePhoto(with: CameraCapturePipelineSupport.makePhotoSettings(output: camera.output), delegate: receiver)
             defer { withExtendedLifetime(receiver) {} }
             for await data in photos {
-                try check()
+                try check(completed: true)
                 guard let source = CGImageSourceCreateWithData(data as CFData, nil),
                       let photo = CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true,
                         kCGImageSourceThumbnailMaxPixelSize: 1024] as CFDictionary) else { throw POSIXError(.EIO) }

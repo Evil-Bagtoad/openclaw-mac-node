@@ -7,7 +7,7 @@ server.on('listening', () => writeFileSync(`${dir}/port`, String(server.address(
 server.on('connection', socket => {
   const send = frame => socket.send(JSON.stringify(frame));
   const event = (event, payload) => send({ type: 'event', event, payload });
-  const file = { folder: require('node:fs').realpathSync(dir) + '/files', name: 'sample.txt' };
+  const file = { folder: require('node:fs').readFileSync(`${dir}/selected-path`, 'utf8'), name: 'sample.txt' };
   const lookup = ['system.which', { bins: ['ls'] }];
   const cases = [lookup, [...lookup, data => assert.match(data.bins.ls, /\/bin\/ls$/)], lookup,
     ['clawlink.system.info', {}, data => assert.ok(data.macOS && Number(data.processors) > 0)],

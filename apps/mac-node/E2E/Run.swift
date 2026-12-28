@@ -24,6 +24,7 @@ import OpenClawKit
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         try gate.addFolder(folder)
         guard let path = gate.folders.keys.first else { throw CocoaError(.fileNoSuchFile) }
+        try path.write(to: root.appending(path: "selected-path"), atomically: true, encoding: .utf8)
         for action in [Capability.write, .delete, .read] {
             gate.configure(Scope(action: action, folder: path), action == .read ? .always : .ask)
         }
