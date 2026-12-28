@@ -197,6 +197,52 @@ final class LinkTests: XCTestCase {
         }
     }
 
+    @MainActor func testLateLookupCannotClearReplacement() async throws {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        let url = try XCTUnwrap(URL(string: "wss://test.ts.net"))
+        for revokeReplacement in [false, true] {
+            let spy = Probes()
+            let (firstReady, firstSignal) = AsyncStream<Void>.makeStream()
+            let (firstRelease, firstResume) = AsyncStream<Void>.makeStream()
+            let (secondReady, secondSignal) = AsyncStream<Void>.makeStream()
+            let (secondRelease, secondResume) = AsyncStream<Void>.makeStream()
+            let gate = PermissionGate(log: try makeLog(), store: store, afterProbe: {
+                switch spy.count {
+                case 1: firstSignal.finish(); for await _ in firstRelease {}
+                case 2: secondSignal.finish(); for await _ in secondRelease {}
+                default: break
+                }
+            }, probe: { _ in spy.hit() })
+            gate.bind(url, fresh: true); gate.connection(true); gate.select(.always)
+            let raw = #"{"bins":["git","ls"]}"#
+            let first = Task {
+                defer { firstSignal.finish() }
+                return await gate.invoke(.init(id: "old", command: "system.which", paramsJSON: raw))
+            }
+            for await _ in firstReady {}
+            gate.select(.never); gate.select(.always)
+            let second = Task {
+                defer { secondSignal.finish() }
+                return await gate.invoke(.init(id: "new", command: "system.which", paramsJSON: raw))
+            }
+            for await _ in secondReady {}
+            firstResume.finish()
+            let stale = await first.value
+            XCTAssertFalse(stale.ok); XCTAssertNil(stale.payloadJSON)
+            gate.cancel("old")
+            let busy = await gate.invoke(.init(id: "other", command: "system.which", paramsJSON: raw))
+            XCTAssertFalse(busy.ok); XCTAssertEqual(spy.count, 2)
+            if revokeReplacement { gate.cancel("new") }
+            secondResume.finish()
+            let result = await second.value
+            XCTAssertEqual(result.ok, !revokeReplacement)
+            XCTAssertEqual(result.payloadJSON == nil, revokeReplacement)
+            XCTAssertEqual(spy.count, revokeReplacement ? 2 : 3)
+        }
+    }
+
     @MainActor func testSuspendedApprovalAcrossRevocation() async throws {
         let suite = UUID().uuidString
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))
