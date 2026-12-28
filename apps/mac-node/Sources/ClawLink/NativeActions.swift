@@ -16,7 +16,14 @@ private final class PhotoReceiver: NSObject, AVCapturePhotoCaptureDelegate {
     }
 }
 
-@MainActor final class NativeActions {
+@MainActor protocol ActionBackend {
+    func stop()
+    func perform(_ action: LocalAction, folder: SelectedFolder?, deadline: ContinuousClock.Instant) async throws -> String
+}
+
+@MainActor final class NativeActions: ActionBackend {
+    private let now: @Sendable () -> ContinuousClock.Instant
+    init(now: @escaping @Sendable () -> ContinuousClock.Instant) { self.now = now }
     private var generation = 0
     private var cleanup: (() -> Void)?
 
@@ -38,7 +45,7 @@ private final class PhotoReceiver: NSObject, AVCapturePhotoCaptureDelegate {
     func perform(_ action: LocalAction, folder: SelectedFolder?, deadline: ContinuousClock.Instant) async throws -> String {
         let stamp = generation
         func check() throws {
-            guard stamp == generation, ContinuousClock.now < deadline, !Task.isCancelled else { throw CancellationError() }
+            guard stamp == generation, now() < deadline, !Task.isCancelled else { throw CancellationError() }
         }
         let timeout = Task { [weak self] in
             do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
@@ -72,7 +79,7 @@ private final class PhotoReceiver: NSObject, AVCapturePhotoCaptureDelegate {
             return try encode(["text": text])
         case .notify:
             let center = UNUserNotificationCenter.current()
-            guard try await center.requestAuthorization(options: [.alert]) else { throw POSIXError(.EPERM) }
+            guard await center.notificationSettings().authorizationStatus == .authorized else { throw POSIXError(.EPERM) }
             try check()
             let content = UNMutableNotificationContent()
             content.title = "ClawLink: " + (action.fields["title"] ?? "")
@@ -80,7 +87,7 @@ private final class PhotoReceiver: NSObject, AVCapturePhotoCaptureDelegate {
             try await center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
             return "{}"
         case .screen:
-            guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else { throw POSIXError(.EPERM) }
+            guard CGPreflightScreenCaptureAccess() else { throw POSIXError(.EPERM) }
             try check()
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             try check()
@@ -108,9 +115,9 @@ private final class PhotoReceiver: NSObject, AVCapturePhotoCaptureDelegate {
             }
             return "{}"
         case .microphone:
-            guard await AVCaptureDevice.requestAccess(for: .audio) else { throw POSIXError(.EPERM) }
+            guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { throw POSIXError(.EPERM) }
             try check()
-            guard ContinuousClock.now + .seconds(3) < deadline else { throw URLError(.timedOut) }
+            guard now() + .seconds(3) < deadline else { throw URLError(.timedOut) }
             let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString + ".m4a")
             let recorder = try AVAudioRecorder(url: url, settings: [AVFormatIDKey: kAudioFormatMPEG4AAC,
                 AVSampleRateKey: 22050, AVNumberOfChannelsKey: 1])
@@ -121,7 +128,7 @@ private final class PhotoReceiver: NSObject, AVCapturePhotoCaptureDelegate {
             guard !data.isEmpty else { throw POSIXError(.EIO) }
             return try encode(["format": "m4a", "base64": data.base64EncodedString()])
         case .camera:
-            guard await AVCaptureDevice.requestAccess(for: .video) else { throw POSIXError(.EPERM) }
+            guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { throw POSIXError(.EPERM) }
             try check()
             let camera = try CameraCapturePipelineSupport.preparePhotoSession(preferFrontCamera: true, deviceId: nil,
                 pickCamera: { _, _ in

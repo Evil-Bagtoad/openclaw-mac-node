@@ -31,7 +31,8 @@ extension LookupPrompt {
     @Published private(set) var temporaryRules = [Scope: Grant]()
     @Published private(set) var folders = [String: SelectedFolder]()
     @Published var actionError: String?
-    private let native = NativeActions()
+    private let native: any ActionBackend
+    private var activeScope: Scope?
     private var timers = [Scope: Task<Void, Never>]()
     let log: AccessLog
     private let store: UserDefaults
@@ -48,10 +49,11 @@ extension LookupPrompt {
     private let key = "ClawLink.lookup.v1"
 
     init(log: AccessLog, store: UserDefaults = .standard, now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
-         prompt: any LookupPrompt = ApprovalPanel(),
+         prompt: any LookupPrompt = ApprovalPanel(), native: (any ActionBackend)? = nil,
          afterProbe: (@Sendable () async -> Void)? = nil,
          probe: @escaping @Sendable (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }) {
         self.log = log; self.afterProbe = afterProbe
+        self.native = native ?? NativeActions(now: now)
         self.store = store; self.now = now; self.prompt = prompt; self.probe = probe
         refreshLog()
     }
@@ -96,17 +98,17 @@ extension LookupPrompt {
     private func interrupt() {
         permit?.revoke(); permit = nil
         native.stop()
-        revision += 1; current = nil; prompt.dismiss()
+        revision += 1; current = nil; activeScope = nil; prompt.dismiss()
     }
 
-    private func invalidate() {
-        interrupt()
+    private func invalidate(global: Bool = false) {
+        if global || activeScope == nil { interrupt() }
         expiry?.cancel(); expiry = nil; grant = nil
     }
 
     func connection(_ connected: Bool) {
         endSessions()
-        invalidate(); online = connected && !origin.isEmpty
+        invalidate(global: true); online = connected && !origin.isEmpty
     }
 
     private func endSessions() {
@@ -115,7 +117,7 @@ extension LookupPrompt {
     }
 
     func revokeAll() {
-        endSessions(); rules = [:]; folders = [:]; select(.never)
+        endSessions(); invalidate(global: true); rules = [:]; folders = [:]; mode = .never; save()
     }
 
     func addFolder(_ url: URL) throws {
@@ -125,7 +127,6 @@ extension LookupPrompt {
     }
 
     func removeFolder(_ path: String) {
-        interrupt()
         for action in Capability.allCases where action.isFile {
             configure(Scope(action: action, folder: path), .never)
         }
@@ -133,7 +134,8 @@ extension LookupPrompt {
     }
 
     func configure(_ scope: Scope, _ value: Mode) {
-        interrupt(); timers.removeValue(forKey: scope)?.cancel(); temporaryRules[scope] = nil
+        if activeScope == scope { interrupt() }
+        timers.removeValue(forKey: scope)?.cancel(); temporaryRules[scope] = nil
         rules[scope] = value == .always && scope.action.requiresConfirmation ? .ask : value
         save()
     }
@@ -179,15 +181,15 @@ extension LookupPrompt {
     }
 
     func refreshLog() {
-        do { events = try log.latest() }
+        do { events = try log.latest(); logError = nil }
         catch { events = []; logError = "Reading activity: \(error.localizedDescription)" }
     }
 
     func invoke(_ request: BridgeInvokeRequest) async -> BridgeInvokeResponse {
         let names = Lookup.validated(request)
-        func reply(_ payload: String? = nil) -> BridgeInvokeResponse {
+        func reply(_ payload: String? = nil, outcome: AccessLog.Outcome = .denied) -> BridgeInvokeResponse {
             let title = request.command == "system.which" ? "Executable lookup" : (Capability(rawValue: request.command)?.title ?? "Unknown request")
-            let event = AccessLog.Event(time: Date(), allowed: payload != nil, count: names?.count ?? 0, action: title)
+            let event = AccessLog.Event(time: Date(), outcome: payload == nil ? outcome : .completed, count: names?.count ?? 0, action: title)
             do { try log.append(event); refreshLog() }
             catch { logError = "Saving activity: \(error.localizedDescription)" }
             return .init(id: request.id, ok: payload != nil, payloadJSON: payload)
@@ -198,13 +200,14 @@ extension LookupPrompt {
         let deadline = now().advanced(by: .milliseconds(budget - 500))
         let stamp = revision
         current = request.id
-        defer { if stamp == revision { current = nil; permit = nil } }
+        defer { if stamp == revision { current = nil; permit = nil; activeScope = nil } }
         func valid() -> Bool {
             stamp == revision && online && !Task.isCancelled && now() < deadline
         }
         if request.command != "system.which" {
             guard let action = LocalAction(request) else { return reply() }
             let scope = action.scope
+            activeScope = scope
             let folder = scope.folder.flatMap { folders[$0] }
             guard !scope.action.isFile || folder != nil else { return reply() }
             let rule = rules[scope] ?? .never
@@ -219,11 +222,12 @@ extension LookupPrompt {
             guard valid(), now() < cutoff else { return reply() }
             do {
                 let result = try await native.perform(action, folder: folder, deadline: cutoff)
-                guard valid(), now() < cutoff else { return reply() }
+                guard valid(), now() < cutoff else { return reply(outcome: .withheld) }
                 return reply(result)
             } catch {
-                if valid() { actionError = "\(scope.action.title): \(error.localizedDescription)" }
-                return reply()
+                if !valid() || now() >= cutoff || error is CancellationError { return reply(outcome: .cancelled) }
+                actionError = "\(scope.action.title): \(error.localizedDescription)"
+                return reply(outcome: .failed)
             }
         }
         guard let names, names.allSatisfy({ !blocked.contains($0.lowercased()) }) else { return reply() }
@@ -241,8 +245,9 @@ extension LookupPrompt {
         let cutoff = covered ? min(deadline, grant?.end ?? deadline) : deadline
         let ticket = LookupPermit(until: cutoff, now: now)
         permit = ticket
-        guard let payload = await Lookup.resolve(names, permit: ticket, probe: probe, afterProbe: afterProbe),
-              valid(), now() < cutoff else { return reply() }
+        let resolved = await Lookup.resolve(names, permit: ticket, probe: probe, afterProbe: afterProbe)
+        guard valid(), now() < cutoff else { return reply(outcome: .cancelled) }
+        guard let payload = resolved else { return reply(outcome: .failed) }
         if extend { temporary(minutes: 15, names: Set(names)) }
         return reply(payload)
     }

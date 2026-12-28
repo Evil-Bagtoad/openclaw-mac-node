@@ -7,11 +7,19 @@ server.on('listening', () => writeFileSync(`${dir}/port`, String(server.address(
 server.on('connection', socket => {
   const send = frame => socket.send(JSON.stringify(frame));
   const event = (event, payload) => send({ type: 'event', event, payload });
-  const cases = [false, true, false];
+  const file = { folder: require('node:fs').realpathSync(dir) + '/files', name: 'sample.txt' };
+  const lookup = ['system.which', { bins: ['ls'] }];
+  const cases = [lookup, [...lookup, data => assert.match(data.bins.ls, /\/bin\/ls$/)], lookup,
+    ['clawlink.system.info', {}, data => assert.ok(data.macOS && Number(data.processors) > 0)],
+    ['clawlink.file.write', {...file, text: 'sample'}, data => assert.deepEqual(data, {})],
+    ['clawlink.file.read', file, data => assert.equal(data.text, 'sample')],
+    ['clawlink.file.read', file],
+    ['clawlink.file.delete', file, data => assert.deepEqual(data, {})],
+    ['clawlink.terminal.fixed', {command: '/usr/bin/uname -m'}, data => assert.match(data.stdout.trim(), /^(arm64|x86_64)$/)]];
   let index = 0;
   const request = () => event('node.invoke.request', {
-    id: `check-${index}`, nodeId: 'fixture', command: 'system.which',
-    paramsJSON: JSON.stringify({ bins: ['ls'] }), timeoutMs: 10000,
+    id: `check-${index}`, nodeId: 'fixture', command: cases[index][0],
+    paramsJSON: JSON.stringify(cases[index][1]), timeoutMs: 10000,
   });
   event('connect.challenge', { nonce: 'clawlink-mac-fixture', ts: Date.now() });
   socket.on('message', raw => {
@@ -31,8 +39,8 @@ server.on('connection', socket => {
     if (id) send({ type: 'res', id, ok: true, payload: {} });
     if (method !== 'node.invoke.result') return;
     assert.equal(params.id, `check-${index}`);
-    assert.equal(params.ok, cases[index]);
-    if (params.ok) assert.match(JSON.parse(params.payloadJSON).bins.ls, /\/bin\/ls$/);
+    assert.equal(params.ok, !!cases[index][2]);
+    if (params.ok) cases[index][2](JSON.parse(params.payloadJSON));
     else { assert.equal(params.payloadJSON, undefined); assert.equal(params.payload, undefined); }
     if (++index < cases.length) request();
     else writeFileSync(`${dir}/complete`, 'denied allowed revoked');

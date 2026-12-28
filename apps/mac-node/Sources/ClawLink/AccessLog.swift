@@ -6,16 +6,25 @@ struct AccessLog: Sendable {
     static let previewCount = 10
     let file: URL
 
+    enum Outcome: String, Sendable {
+        case denied = "Denied"
+        case completed = "Allowed: completed"
+        case failed = "Allowed: failed"
+        case cancelled = "Allowed: cancelled"
+        case withheld = "Allowed: completed, result withheld"
+        case legacy = "Allowed"
+    }
+
     struct Event: Identifiable, Sendable {
         let id = UUID()
         let time: Date
-        let allowed: Bool
+        let outcome: Outcome
+        var allowed: Bool { outcome != .denied }
         let count: Int
         var action: String = "Executable lookup"
 
         var line: String {
-            let outcome = allowed ? "Allowed" : "Denied"
-            return "\(time.ISO8601Format()) | \(action) | \(outcome) | Names: \(count)\n"
+            return "\(time.ISO8601Format()) | \(action) | \(outcome.rawValue) | Names: \(count)\n"
         }
     }
 
@@ -55,11 +64,11 @@ struct AccessLog: Sendable {
         return try String(decoding: data, as: UTF8.self).split(separator: "\n").suffix(Self.previewCount).reversed().map { line in
             let fields = String(line).components(separatedBy: " | ")
             guard fields.count == 4, ["Executable lookup", "Unknown request"].contains(fields[1]) || Capability.allCases.contains(where: { $0.title == fields[1] }),
-                  ["Allowed", "Denied"].contains(fields[2]),
+                  let outcome = Outcome(rawValue: fields[2]),
                   fields[3].hasPrefix("Names: "), let count = Int(fields[3].dropFirst(7)) else {
                 throw CocoaError(.fileReadCorruptFile)
             }
-            return Event(time: try Date(fields[0], strategy: .iso8601), allowed: fields[2] == "Allowed", count: count, action: fields[1])
+            return Event(time: try Date(fields[0], strategy: .iso8601), outcome: outcome, count: count, action: fields[1])
         }
     }
 

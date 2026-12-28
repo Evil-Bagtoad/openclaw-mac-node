@@ -7,10 +7,10 @@ enum Capability: String, CaseIterable, Codable, Sendable {
     case read = "clawlink.file.read"
     case write = "clawlink.file.write"
     case delete = "clawlink.file.delete"
-    case screen = "screen.snapshot"
+    case screen = "clawlink.screen.snapshot"
     case input = "clawlink.input"
     case clipboard = "clawlink.clipboard.read"
-    case camera = "camera.snap"
+    case camera = "clawlink.camera.snap"
     case microphone = "clawlink.microphone.clip"
     case notify = "system.notify"
 

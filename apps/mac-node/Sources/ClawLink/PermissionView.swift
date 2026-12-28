@@ -1,5 +1,7 @@
 import SwiftUI
 import AppKit
+import AVFoundation
+import UserNotifications
 
 @MainActor final class ApprovalPanel: LookupPrompt {
     typealias Answer = PermissionGate.Answer
@@ -117,6 +119,24 @@ struct ScopeRow: View {
     var body: some View {
         HStack {
             Text(scope.action.title); Spacer()
+            if [.camera, .microphone, .screen, .notify, .input].contains(scope.action) {
+                Button {
+                    Task {
+                        do {
+                            let granted: Bool
+                            switch scope.action {
+                            case .camera: granted = await AVCaptureDevice.requestAccess(for: .video)
+                            case .microphone: granted = await AVCaptureDevice.requestAccess(for: .audio)
+                            case .screen: granted = CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess()
+                            case .notify: granted = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert])
+                            case .input: granted = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+                            default: return
+                            }
+                            gate.actionError = granted ? nil : "Review \(scope.action.title) in System Settings."
+                        } catch { gate.actionError = error.localizedDescription }
+                    }
+                } label: { Image(systemName: "lock.shield") }.help("Set up macOS access for \(scope.action.title)")
+            }
             if let grant = gate.temporaryRules[scope] {
                 TimelineView(.periodic(from: .now, by: 1)) { _ in
                     Text(grant.end.map { "\(max(0, ContinuousClock.now.duration(to: $0).components.seconds))s" } ?? "Session")
@@ -151,7 +171,7 @@ struct ActivityView: View {
                 ForEach(gate.events) { event in
                     HStack {
                         Text(event.time, format: .dateTime.month().day().hour().minute()); Spacer()
-                        Text(event.action); Text(event.allowed ? "Allowed" : "Denied")
+                        Text(event.action); Text(event.outcome.rawValue)
                     }
                 }
             }.frame(maxHeight: 88)

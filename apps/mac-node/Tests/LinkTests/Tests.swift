@@ -24,6 +24,20 @@ private final class Probes: Sendable {
     func dismiss() { dismissed = true }
 }
 
+@MainActor private final class TestActions: ActionBackend {
+    var during: (() -> Void)?
+    var fail = false
+    var stops = 0
+    var calls = 0
+    func stop() { stops += 1 }
+    func perform(_ action: LocalAction, folder: SelectedFolder?, deadline: ContinuousClock.Instant) async throws -> String {
+        calls += 1
+        let work = during; during = nil; work?()
+        if fail { throw POSIXError(.EIO) }
+        return "{}"
+    }
+}
+
 final class LinkTests: XCTestCase {
     private func makeLog() throws -> AccessLog {
         let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
@@ -53,7 +67,7 @@ final class LinkTests: XCTestCase {
         let text = try String(contentsOf: output, encoding: .utf8)
         XCTAssertEqual(text, try String(contentsOf: log.file, encoding: .utf8))
         XCTAssertEqual(text.split(separator: "\n").count, 66)
-        XCTAssertTrue(text.hasSuffix("Executable lookup | Allowed | Names: 1\n"))
+        XCTAssertTrue(text.hasSuffix("Executable lookup | Allowed: completed | Names: 1\n"))
         XCTAssertFalse(text.contains("private-name"))
         try FileManager.default.removeItem(at: log.file)
         reopened.refreshLog(); XCTAssertTrue(reopened.events.isEmpty)
@@ -115,12 +129,13 @@ final class LinkTests: XCTestCase {
         defer { store.removePersistentDomain(forName: suite) }
         let url = try XCTUnwrap(URL(string: "wss://test.ts.net"))
         let request = BridgeInvokeRequest(id: "1", command: "system.which", paramsJSON: #"{"bins":["git","ls"]}"#)
-        for change in ["disable", "reenable", "disconnect", "block", "cancel", "forget", "expire"] {
+        for change in ["disable", "reenable", "disconnect", "block", "cancel", "forget", "expire", "final", "all"] {
+            let pauseAt = change == "final" ? 2 : 1
             let spy = Probes()
             let (started, signal) = AsyncStream<Void>.makeStream()
             let (release, resume) = AsyncStream<Void>.makeStream()
             let gate = PermissionGate(log: try makeLog(), store: store, now: { spy.clock.withLock { $0 } }, afterProbe: {
-                if spy.count == 1 { signal.finish(); for await _ in release {} }
+                if spy.count == pauseAt { signal.finish(); for await _ in release {} }
             }, probe: { _ in spy.hit() })
             gate.bind(url, fresh: true); gate.connection(true); gate.select(.always)
             if change == "expire" {
@@ -133,7 +148,8 @@ final class LinkTests: XCTestCase {
             }
             for await _ in started {}
             switch change {
-            case "disable": gate.select(.never)
+            case "disable", "final": gate.select(.never)
+            case "all": gate.revokeAll()
             case "reenable": gate.select(.never); gate.select(.always)
             case "disconnect": gate.connection(false); gate.connection(true)
             case "block": gate.setBlocked("ls", true)
@@ -144,13 +160,93 @@ final class LinkTests: XCTestCase {
             }
             resume.finish()
             let result = await task.value
-            XCTAssertEqual(spy.count, 1, change)
+            XCTAssertEqual(spy.count, pauseAt, change)
+            XCTAssertEqual(gate.events.first?.outcome, .cancelled)
             XCTAssertFalse(result.ok, change); XCTAssertNil(result.payloadJSON, change)
             if change == "reenable" {
                 let fresh = await gate.invoke(request)
                 XCTAssertTrue(fresh.ok); XCTAssertEqual(spy.count, 3)
             }
         }
+    }
+
+    @MainActor func testBlockedProbeAndMisses() async throws {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        let spy = Probes()
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        let release = DispatchSemaphore(value: 0)
+        let gate = PermissionGate(log: try makeLog(), store: store, probe: { _ in
+            _ = spy.hit()
+            if spy.count == 1 {
+                signal.finish()
+                if release.wait(timeout: .now() + 3) == .timedOut { XCTFail("Probe release timed out") }
+            }
+            return false
+        })
+        gate.bind(try XCTUnwrap(URL(string: "wss://test.ts.net"))); gate.connection(true); gate.select(.always)
+        let request = BridgeInvokeRequest(id: "1", command: "system.which", paramsJSON: #"{"bins":["ls"]}"#)
+        let work = Task { defer { signal.finish() }; return await gate.invoke(request) }
+        for await _ in started {}
+        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(100)) { release.signal() }
+        gate.select(.never)
+        let result = await work.value
+        XCTAssertNil(result.payloadJSON); XCTAssertFalse(result.ok); XCTAssertEqual(spy.count, 1)
+        gate.select(.always)
+        let miss = await gate.invoke(request)
+        XCTAssertTrue(miss.ok); XCTAssertEqual(spy.count, 5)
+    }
+
+    @MainActor func testNativeScopeAndAudit() async throws {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        let actions = TestActions(), prompt = FakePrompt(), spy = Probes()
+        let gate = PermissionGate(log: try makeLog(), store: store, now: { spy.clock.withLock { $0 } }, prompt: prompt, native: actions)
+        gate.bind(try XCTUnwrap(URL(string: "wss://test.ts.net"))); gate.connection(true)
+        prompt.answer = .once
+        for feature in [Capability.camera, .microphone, .clipboard, .screen, .input, .notify] {
+            let scope = Scope(action: feature)
+            let fields = feature == .input ? ["key": "up"] : (feature == .notify ? ["title": "Title", "body": "Body"] : [:])
+            let request = BridgeInvokeRequest(id: "native", command: feature.rawValue, paramsJSON: String(decoding: try JSONEncoder().encode(fields), as: UTF8.self))
+            gate.configure(scope, .ask)
+            prompt.during = { gate.configure(Scope(action: .info), .never) }
+            actions.during = { gate.select(.never) }
+            let result = await gate.invoke(request)
+            XCTAssertTrue(result.ok); XCTAssertEqual(gate.events.first?.outcome, .completed)
+            actions.fail = true
+            let failed = await gate.invoke(request)
+            XCTAssertFalse(failed.ok); XCTAssertEqual(gate.events.first?.outcome, .failed)
+            actions.fail = false
+            let before = actions.stops
+            actions.during = { gate.configure(scope, .never) }
+            let late = await gate.invoke(request)
+            XCTAssertNil(late.payloadJSON); XCTAssertEqual(actions.stops, before + 1)
+            XCTAssertEqual(gate.events.first?.outcome, .withheld)
+            let calls = actions.calls
+            _ = await gate.invoke(request)
+            XCTAssertEqual(actions.calls, calls); XCTAssertEqual(gate.events.first?.outcome, .denied)
+        }
+        let info = Scope(action: .info)
+        let request = BridgeInvokeRequest(id: "native", command: info.action.rawValue, paramsJSON: "{}")
+        let changes: [() -> Void] = [{ gate.cancel("native") }, { gate.revokeAll() }, { gate.connection(false) },
+            { spy.clock.withLock { $0 = $0.advanced(by: .seconds(1)) } }]
+        for change in changes {
+            gate.connection(true); gate.allowTemporarily(info, minutes: 5)
+            spy.clock.withLock { $0 = $0.advanced(by: .seconds(299)) }
+            actions.during = change
+            let result = await gate.invoke(request)
+            XCTAssertFalse(result.ok); XCTAssertNil(result.payloadJSON); XCTAssertEqual(gate.events.first?.outcome, .withheld)
+        }
+        let folder = gate.log.file.deletingLastPathComponent()
+        try gate.addFolder(folder)
+        let path = try XCTUnwrap(gate.folders.keys.first)
+        gate.configure(Scope(action: .read, folder: path), .always)
+        actions.during = { gate.removeFolder(path) }
+        let params = try JSONEncoder().encode(["folder": path, "name": "sample.txt"])
+        let read = await gate.invoke(.init(id: "read", command: Capability.read.rawValue, paramsJSON: String(decoding: params, as: UTF8.self)))
+        XCTAssertFalse(read.ok); XCTAssertNil(read.payloadJSON); XCTAssertEqual(gate.events.first?.outcome, .withheld)
     }
 
     @MainActor func testApprovalScopeAndLateAnswers() async throws {
