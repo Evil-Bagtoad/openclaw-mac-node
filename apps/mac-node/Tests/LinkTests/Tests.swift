@@ -26,6 +26,7 @@ private final class Probes: Sendable {
 }
 
 @MainActor private final class TestActions: ActionBackend {
+    var hasStoppingCommand = false
     var hasAdmittedFileOperation = false
     var during: (() -> Void)?
     var suspend: (() async -> Void)?
@@ -656,6 +657,32 @@ final class LinkTests: XCTestCase {
         gate.connection(false)
     }
 
+    @MainActor func testCommandDrainAcrossReconnect() async throws {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        let backend = TestActions(), prompt = FakePrompt(), spy = Probes()
+        let gate = PermissionGate(log: try makeLog(), store: store, prompt: prompt, native: backend, probe: { _ in spy.hit() })
+        gate.bind(try XCTUnwrap(URL(string: "wss://test.ts.net"))); gate.connection(true)
+        gate.select(.always); gate.setNewCommandPrompts(true); prompt.answer = .once
+        backend.during = { [weak backend, weak gate] in
+            backend?.hasStoppingCommand = true
+            gate?.cancel("stop")
+        }
+        let raw = #"{"executable":"/bin/sleep","arguments":["8"],"directory":"/"}"#
+        let stopped = await gate.invoke(.init(id: "stop", command: CommandRequest.route, paramsJSON: raw))
+        XCTAssertFalse(stopped.ok); XCTAssertNil(stopped.payloadJSON); XCTAssertTrue(gate.stoppingCommand)
+        gate.connection(false); gate.connection(true)
+        let lookup = BridgeInvokeRequest(id: "next", command: "system.which", paramsJSON: #"{"bins":["ls"]}"#)
+        let busy = await gate.invoke(lookup)
+        XCTAssertFalse(busy.ok); XCTAssertEqual(spy.count, 0)
+        backend.hasStoppingCommand = false
+        let limit = ContinuousClock.now + .seconds(3)
+        while gate.stoppingCommand && ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(20)) }
+        let recovered = await gate.invoke(lookup)
+        XCTAssertTrue(recovered.ok); XCTAssertEqual(spy.count, 1)
+    }
+
     @MainActor func testNativeCommandCancellationAndDeadline() async throws {
         let raw = #"{"executable":"/bin/sleep","arguments":["8"],"directory":"/"}"#
         let action = try XCTUnwrap(LocalAction(.init(id: "sleep", command: CommandRequest.route, paramsJSON: raw)))
@@ -679,6 +706,7 @@ final class LinkTests: XCTestCase {
             let limit = ContinuousClock.now + .seconds(2)
             while process.isRunning && ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(20)) }
             XCTAssertFalse(process.isRunning, reason)
+            XCTAssertFalse(backend.hasStoppingCommand, reason)
             if !process.isRunning { XCTAssertEqual(process.terminationReason, .uncaughtSignal, reason) }
         }
     }

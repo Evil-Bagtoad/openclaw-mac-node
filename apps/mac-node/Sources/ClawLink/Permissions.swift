@@ -26,6 +26,18 @@ extension LookupPrompt {
     @Published private(set) var grant: Grant?
     @Published private(set) var online = false
     @Published private(set) var drainingRevision: Int?
+    @Published private(set) var stoppingCommand = false
+
+    private func trackCommandExit() {
+        guard !stoppingCommand, native.hasStoppingCommand else { return }
+        stoppingCommand = true
+        Task { [weak self] in
+            while self?.native.hasStoppingCommand == true {
+                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+            }
+            self?.stoppingCommand = false
+        }
+    }
     @Published private(set) var events = [AccessLog.Event]()
     @Published private(set) var logError: String?
     @Published private(set) var rules = [Scope: Mode]()
@@ -129,6 +141,7 @@ extension LookupPrompt {
         }
         permit = nil
         native.stop()
+        trackCommandExit()
         revision += 1; current = nil; activeScope = nil; usingOverride = false; prompt.dismiss()
     }
 
@@ -298,13 +311,15 @@ extension LookupPrompt {
             return .init(id: request.id, ok: false, payloadJSON: nil)
         }
         if let end = allCommandsUntil, now() >= end { endAllCommands() }
-        guard online, current == nil, drainingRevision == nil, !Task.isCancelled else { return reply() }
+        guard online, current == nil, drainingRevision == nil, !stoppingCommand, !native.hasStoppingCommand,
+              !Task.isCancelled else { return reply() }
         let budget = min(request.timeoutMs ?? 15000, 15000)
         guard budget > 500 else { return reply() }
         let deadline = now().advanced(by: .milliseconds(budget - 500))
         let stamp = revision
         current = request.id
         defer {
+            trackCommandExit()
             if drainingRevision == stamp { drainingRevision = nil }
             if stamp == revision { current = nil; permit = nil; activeScope = nil; usingOverride = false }
         }

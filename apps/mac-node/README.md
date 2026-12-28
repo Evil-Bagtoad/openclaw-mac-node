@@ -27,7 +27,7 @@ The separately authorized `clawlink.command.run` route accepts structured `execu
 
 **Allow all commands temporarily** requires local macOS authentication. For 5, 30 or 60 minutes it takes precedence over command and lookup rules, including explicit blocks. Saved settings stay intact. Stop now, disconnect or expiry restores them. Revoke all also clears permissions. Other Mac and folder controls still apply to their own requests. Programs run with the user's privileges and can affect files outside those folders or start independent processes. A timer limits ClawLink authorization, not the lifetime of those processes. Rules identify paths rather than executable contents; review programs and working folders you trust. Standard output is limited to 64 KiB. The request budget still applies.
 
-Turning off **Ask about new commands** cancels pending first-use prompts and withholds the result of an in-flight first-use **Allow once** request. Saved rules and independent grants remain active. On cancellation ClawLink sends SIGTERM to the running command. A program that ignores SIGTERM or starts other processes can continue working after revocation.
+Turning off **Ask about new commands** cancels pending first-use prompts and withholds the result of an in-flight first-use **Allow once** request. Saved rules and independent grants remain active. On cancellation ClawLink sends SIGTERM to the running command. The running app declines new requests, even across reconnects, until the direct child exits. A program that ignores SIGTERM can keep working and leave ClawLink waiting indefinitely. Other processes started by the command can survive the direct child. The wait is local to this app process.
 
 ## Capability controls
 

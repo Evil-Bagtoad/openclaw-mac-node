@@ -20,6 +20,7 @@ private final class PhotoReceiver: NSObject, AVCapturePhotoCaptureDelegate {
 enum ActionCompletion: Error { case withheld }
 
 @MainActor protocol ActionBackend {
+    var hasStoppingCommand: Bool { get }
     var hasAdmittedFileOperation: Bool { get }
     func beginRevocation()
     func stop()
@@ -40,6 +41,13 @@ enum ActionCompletion: Error { case withheld }
     }
     private var generation = 0
     private var cleanup: (() -> Void)?
+    private var stoppingCommand: Process?
+
+    var hasStoppingCommand: Bool {
+        if stoppingCommand?.isRunning == true { return true }
+        stoppingCommand = nil
+        return false
+    }
 
     var hasAdmittedFileOperation: Bool { filePermit?.hasAdmittedOperation == true }
     func beginRevocation() { filePermit?.beginRevocation() }
@@ -61,6 +69,7 @@ enum ActionCompletion: Error { case withheld }
     }
 
     func perform(_ action: LocalAction, folder: SelectedFolder?, deadline: ContinuousClock.Instant) async throws -> String {
+        guard !hasStoppingCommand else { throw POSIXError(.EBUSY) }
         let stamp = generation
         func check(completed: Bool = false) throws {
             guard stamp == generation, now() < deadline, !Task.isCancelled else {
@@ -116,8 +125,11 @@ enum ActionCompletion: Error { case withheld }
             }
             try check()
             try process.run()
-            cleanup = {
-                if process.isRunning { process.terminate() }
+            cleanup = { [weak self] in
+                if process.isRunning {
+                    self?.stoppingCommand = process
+                    process.terminate()
+                }
                 reader.closeFile()
             }
             didLaunch(process)
