@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import AVFoundation
 import OpenClawKit
 import ScreenCaptureKit
@@ -77,16 +78,43 @@ enum ActionCompletion: Error { case withheld }
             filePermit = permit
             return try await folder.perform(action, permit: permit, beforeStep: beforeFileStep)
         case .terminal:
-            guard let command = action.fields["command"], LocalAction.commands.contains(command) else { throw POSIXError(.EINVAL) }
-            let words = command.components(separatedBy: " ")
             let process = Process(), pipe = Pipe()
-            process.executableURL = URL(fileURLWithPath: words[0]); process.arguments = Array(words.dropFirst())
+            if let command = action.invocation {
+                guard action.scope.command == command.key else { throw POSIXError(.EINVAL) }
+                process.executableURL = URL(fileURLWithPath: command.executable, isDirectory: false)
+                process.arguments = command.arguments
+                process.currentDirectoryURL = URL(fileURLWithPath: command.directory, isDirectory: true)
+            } else {
+                guard let command = action.fields["command"], LocalAction.commands.contains(command) else { throw POSIXError(.EINVAL) }
+                let words = command.components(separatedBy: " ")
+                process.executableURL = URL(fileURLWithPath: words[0]); process.arguments = Array(words.dropFirst())
+                process.currentDirectoryURL = URL(fileURLWithPath: "/", isDirectory: true)
+            }
             process.environment = ["LANG": "C"]; process.standardInput = FileHandle.nullDevice
             process.standardOutput = pipe; process.standardError = FileHandle.nullDevice
+            let reader = pipe.fileHandleForReading
+            let fd = reader.fileDescriptor
+            guard fcntl(fd, F_SETFL, O_NONBLOCK) != -1 else { throw POSIXError(.EIO) }
+            var bytes = Data(), buffer = [UInt8](repeating: 0, count: 8192)
+            func drain() throws {
+                while true {
+                    try check()
+                    let count = buffer.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
+                    if count == 0 || (count < 0 && errno == EAGAIN) { return }
+                    if count < 0 && errno == EINTR { continue }
+                    guard count > 0 else { throw POSIXError(.EIO) }
+                    guard bytes.count + count <= 65536 else { throw POSIXError(.EFBIG) }
+                    bytes.append(contentsOf: buffer.prefix(count))
+                }
+            }
+            try check()
             try process.run()
-            cleanup = { if process.isRunning { process.terminate() } }
+            cleanup = {
+                if process.isRunning { process.terminate() }
+                reader.closeFile()
+            }
             while process.isRunning {
-                try check()
+                try drain()
                 do { try await Task.sleep(for: .milliseconds(25)) }
                 catch {
                     if !process.isRunning && process.terminationStatus == 0 { throw ActionCompletion.withheld }
@@ -95,7 +123,7 @@ enum ActionCompletion: Error { case withheld }
             }
             try check(completed: process.terminationStatus == 0)
             guard process.terminationStatus == 0 else { throw POSIXError(.EIO) }
-            let bytes = try pipe.fileHandleForReading.readToEnd() ?? Data()
+            try drain()
             return try encode(["stdout": String(decoding: bytes, as: UTF8.self)])
         case .clipboard:
             guard let text = NSPasteboard.general.string(forType: .string), text.utf8.count <= 65536 else { throw POSIXError(.EINVAL) }

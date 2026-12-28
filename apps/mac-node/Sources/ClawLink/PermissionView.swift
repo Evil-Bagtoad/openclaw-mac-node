@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 import AVFoundation
 import UserNotifications
+import LocalAuthentication
 
 func remainingTime(_ duration: Duration) -> String {
     let parts = max(.zero, duration).components
@@ -34,20 +35,31 @@ func remainingTime(_ duration: Duration) -> String {
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 token = id; pending = continuation
-                let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 410, height: 280),
+                let terminal = action == .terminal
+                let size = terminal ? CGSize(width: 570, height: 385) : CGSize(width: 410, height: 280)
+                let panel = NSPanel(contentRect: NSRect(origin: .zero, size: size),
                                     styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
                 panel.title = "ClawLink - " + (action?.title ?? "Executable lookup")
                 panel.level = .floating; panel.hidesOnDeactivate = false
                 panel.contentView = NSHostingView(rootView: VStack(alignment: .leading, spacing: 12) {
                     Text(verbatim: origin).font(.headline)
-                    Text(action?.title ?? "Share installed paths for these names?")
-                    ScrollView { Text(verbatim: names.joined(separator: "\n")).font(.body.monospaced()) }
+                    Text(terminal ? "Run this command and share its output?" : (action?.title ?? "Share installed paths for these names?"))
+                    if terminal { Text("Commands run as you and can change files. Saved rules include the command and folder.").font(.callout) }
+                    ScrollView { Text(verbatim: names.joined(separator: "\n")).font(.body.monospaced()).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
+                    if terminal {
+                        HStack {
+                            Button("Always deny") { [weak self] in self?.finish(id, .block) }
+                            Button("Allow for 15 min") { [weak self] in self?.finish(id, .quarterHour) }
+                            Button("Until disconnect") { [weak self] in self?.finish(id, .session) }
+                            Button("Always allow") { [weak self] in self?.finish(id, .always) }
+                        }
+                    }
                     HStack {
-                        Button("Deny") { [weak self] in self?.finish(id, .deny) }.keyboardShortcut(.cancelAction)
+                        Button(terminal ? "Deny once" : "Deny") { [weak self] in self?.finish(id, .deny) }.keyboardShortcut(.cancelAction)
                         Button("Allow once") { [weak self] in self?.finish(id, .once) }
                         if action == nil { Button("These names for 15 min") { [weak self] in self?.finish(id, .quarterHour) } }
                     }
-                }.padding().frame(width: 410, height: 280))
+                }.padding().frame(width: size.width, height: size.height))
                 window = panel; panel.center(); panel.orderFrontRegardless()
                 timer = Task { [weak self] in
                     do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
@@ -60,10 +72,51 @@ func remainingTime(_ duration: Duration) -> String {
     }
 }
 
+struct CommandControls: View {
+    @ObservedObject var gate: PermissionGate
+    @State private var authenticating = false
+
+    var body: some View {
+        if let end = gate.allCommandsUntil {
+            VStack(alignment: .leading) {
+                Label("All commands allowed", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange).bold()
+                HStack {
+                    TimelineView(.periodic(from: .now, by: 1)) { _ in
+                        Text(remainingTime(ContinuousClock.now.duration(to: end))).monospacedDigit()
+                    }
+                    Spacer()
+                    Button("Stop now") { gate.endAllCommands() }
+                }
+                Text("Saved command rules are paused.").font(.caption)
+            }
+        } else {
+            Toggle("Ask about new commands", isOn: Binding(get: { gate.askForNewCommands }, set: { gate.setNewCommandPrompts($0) }))
+            Menu("Allow all commands temporarily…") {
+                ForEach([5, 30, 60], id: \.self) { minutes in
+                    Button("\(minutes) minutes") {
+                        let context = gate.commandContext
+                        authenticating = true
+                        Task { @MainActor in
+                            defer { authenticating = false }
+                            let reason = "Allow all commands from the paired Gateway for \(minutes) minutes, including blocked commands. Programs can read and change your files and start other programs."
+                            do {
+                                if try await LAContext().evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) {
+                                    gate.allowAllCommands(minutes: minutes, context: context)
+                                }
+                            } catch { gate.actionError = error.localizedDescription }
+                        }
+                    }
+                }
+            }.disabled(!gate.online || authenticating)
+        }
+    }
+}
+
 struct PermissionView: View {
     @ObservedObject var gate: PermissionGate
     var body: some View {
         Text("Commands").bold()
+        Group {
         HStack {
             Text("which").monospaced(); Spacer()
             if let grant = gate.grant {
@@ -94,9 +147,19 @@ struct PermissionView: View {
                 }
             }
         }
-        ForEach(LocalAction.commands, id: \.self) { command in
-            ScopeRow(gate: gate, scope: Scope(action: .terminal, command: command))
+        ForEach(gate.commandKeys, id: \.self) { command in
+            let scope = Scope(action: .terminal, command: command)
+            if let request = CommandRequest.fromKey(command) {
+                VStack(alignment: .leading) {
+                    Text(verbatim: request.display).font(.caption.monospaced()).fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Button("Forget rule") { gate.removeCommand(scope) }
+                        ScopeRow(gate: gate, scope: scope)
+                    }
+                }
+            } else { ScopeRow(gate: gate, scope: scope) }
         }
+        }.disabled(gate.allCommandsUntil != nil)
         Divider()
         Text("Mac permissions").bold()
         if let error = gate.actionError { Text(error).foregroundStyle(.red).font(.caption) }
@@ -129,9 +192,9 @@ struct ScopeRow: View {
     let scope: Scope
     var body: some View {
         HStack {
-            if let command = scope.command {
+            if let command = scope.command, !command.hasPrefix("argv:") {
                 Text(verbatim: command).font(.caption.monospaced()).textSelection(.enabled)
-            } else { Text(scope.action.title) }
+            } else if scope.command == nil { Text(scope.action.title) }
             Spacer()
             if [.camera, .microphone, .screen, .notify, .input].contains(scope.action) {
                 Button {
@@ -156,7 +219,7 @@ struct ScopeRow: View {
                     Text(grant.end.map { remainingTime(ContinuousClock.now.duration(to: $0)) } ?? "Session")
                         .font(.caption).monospacedDigit().fixedSize(horizontal: false, vertical: true)
                 }
-                Button("Revoke") { gate.configure(scope, .never) }
+                Button("Revoke") { gate.configure(scope, gate.rules[scope] ?? .never) }
             } else {
                 Menu((gate.rules[scope] ?? .never).rawValue) {
                     Button("Never") { gate.configure(scope, .never) }

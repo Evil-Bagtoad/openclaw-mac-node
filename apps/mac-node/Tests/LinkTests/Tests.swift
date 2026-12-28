@@ -495,6 +495,74 @@ final class LinkTests: XCTestCase {
         }
     }
 
+    @MainActor func testRuntimeCommandDecisions() async throws {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        let backend = TestActions(), prompt = FakePrompt(), spy = Probes()
+        let gate = PermissionGate(log: try makeLog(), store: store, now: { spy.clock.withLock { $0 } },
+                                  prompt: prompt, native: backend, probe: { _ in spy.hit() })
+        let url = try XCTUnwrap(URL(string: "wss://test.ts.net"))
+        let first = #"{"executable":"/usr/bin/printf","arguments":["a b"],"directory":"/"}"#
+        let second = #"{"executable":"/usr/bin/printf","arguments":["a","b"],"directory":"/"}"#
+        let third = #"{"executable":"/usr/bin/printf","arguments":["a b"],"directory":"/tmp"}"#
+        let scope = Scope(action: .terminal, command: try XCTUnwrap(CommandRequest(json: first)).key)
+        func verify(_ raw: String, _ expected: Bool, line: UInt = #line) async {
+            let count = backend.calls
+            let result = await gate.invoke(.init(id: "dynamic", command: CommandRequest.route, paramsJSON: raw))
+            XCTAssertEqual(result.ok, expected, line: line)
+            XCTAssertEqual(backend.calls, count + (expected ? 1 : 0), line: line)
+            if !expected { XCTAssertNil(result.payloadJSON, line: line) }
+        }
+        gate.bind(url); gate.connection(true)
+        await verify(first, false); XCTAssertEqual(prompt.calls, 0)
+        gate.setNewCommandPrompts(true)
+        prompt.answer = .once; await verify(first, true); XCTAssertNil(gate.rules[scope])
+        prompt.answer = .block; await verify(first, false)
+        prompt.answer = .always; await verify(second, true)
+        gate.bind(url); gate.connection(true)
+        await verify(first, false); await verify(second, true); XCTAssertEqual(prompt.calls, 3)
+        prompt.answer = .session; await verify(third, true); await verify(third, true)
+        XCTAssertEqual(prompt.calls, 4)
+        let old = gate.commandContext
+        gate.connection(false); gate.connection(true)
+        gate.allowAllCommands(minutes: 5, context: old); XCTAssertNil(gate.allCommandsUntil)
+        prompt.answer = .deny; await verify(third, false)
+        gate.setBlocked("ls", true)
+        let lookup = BridgeInvokeRequest(id: "ls", command: "system.which", paramsJSON: #"{"bins":["ls"]}"#)
+        gate.allowAllCommands(minutes: 5, context: gate.commandContext)
+        await verify(first, true)
+        let found = await gate.invoke(lookup); XCTAssertTrue(found.ok)
+        let info = await gate.invoke(.init(id: "info", command: Capability.info.rawValue, paramsJSON: "{}"))
+        XCTAssertFalse(info.ok)
+        await verify(#"{"executable":"relative","arguments":[],"directory":"/"}"#, false)
+        spy.clock.withLock { $0 += .seconds(300) }
+        await verify(first, false); XCTAssertNil(gate.allCommandsUntil)
+        let blocked = await gate.invoke(lookup); XCTAssertFalse(blocked.ok)
+        await verify(second, true)
+        gate.allowAllCommands(minutes: 30, context: gate.commandContext); gate.endAllCommands()
+        await verify(first, false)
+        gate.allowAllCommands(minutes: 60, context: gate.commandContext)
+        gate.connection(false); gate.connection(true); await verify(first, false)
+        gate.removeCommand(scope); prompt.answer = .always
+        prompt.during = { gate.cancel("dynamic") }; await verify(first, false); XCTAssertNil(gate.rules[scope])
+        prompt.answer = .quarterHour; await verify(first, true)
+        XCTAssertNotNil(gate.temporaryRules[scope])
+        gate.allowAllCommands(minutes: 5, context: gate.commandContext)
+        backend.during = { gate.endAllCommands() }
+        await verify(first, true)
+        XCTAssertNil(gate.allCommandsUntil)
+        XCTAssertNotNil(gate.temporaryRules[scope])
+        gate.allowAllCommands(minutes: 5, context: gate.commandContext)
+        backend.during = { gate.endAllCommands() }
+        await verify(second, true)
+        spy.clock.withLock { $0 += .seconds(901) }
+        prompt.answer = .deny; await verify(first, false)
+        gate.revokeAll(); gate.bind(url); gate.connection(true)
+        await verify(first, false); await verify(second, false)
+        XCTAssertFalse(gate.askForNewCommands); XCTAssertNil(gate.allCommandsUntil)
+    }
+
     @MainActor func testExactCommandRules() async throws {
         let suite = UUID().uuidString
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))

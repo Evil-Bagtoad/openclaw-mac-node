@@ -45,6 +45,7 @@ import OpenClawKit
         let prompt = FixturePrompt()
         let gate = PermissionGate(log: log, store: store, prompt: prompt)
         gate.bind(url, fresh: true)
+        gate.setNewCommandPrompts(true)
         let folder = root.appending(path: "files", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         try gate.addFolder(folder)
@@ -57,7 +58,7 @@ import OpenClawKit
         gate.configure(Scope(action: .terminal, command: "/usr/bin/uname -m"), .ask)
         let session = GatewayNodeSession(trackAllInvokeCancellations: true)
         let options = GatewayConnectOptions(role: "node", scopes: [], scopesAreExplicit: true,
-            caps: ["system"], commands: ["system.which"] + Capability.allCases.map(\.rawValue), permissions: [:], clientId: "openclaw-macos",
+            caps: ["system"], commands: ["system.which", CommandRequest.route] + Capability.allCases.map(\.rawValue), permissions: [:], clientId: "openclaw-macos",
             clientMode: "node", clientDisplayName: "ClawLink test", deviceIdentityProfile: .node,
             allowStoredDeviceAuth: false, deviceAuthGatewayID: url.absoluteString)
         try await session.connect(url: url, connectOptions: options, sessionBox: nil,
@@ -84,7 +85,7 @@ import OpenClawKit
             throw NSError(domain: "ClawLinkFixture", code: 1, userInfo: [NSLocalizedDescriptionKey: "Lookup cancellation did not dismiss the panel cleanly"])
         }
         await session.disconnect()
-        guard try log.latest().reversed().map(\.allowed) == [false, true, false, true, true, true, false, true, true, false],
+        guard try log.latest().reversed().map(\.allowed) == [true, false, true, true, true, false, true, true, false, true],
               !FileManager.default.fileExists(atPath: folder.appending(path: "sample.txt").path) else { throw CocoaError(.fileReadCorruptFile) }
         try await log.export(to: root.appending(path: "export.txt"))
     }

@@ -1,6 +1,53 @@
 import Foundation
 import OpenClawKit
 
+struct CommandRequest: Codable, Sendable {
+    static let route = "clawlink.command.run"
+    let executable: String
+    let arguments: [String]
+    let directory: String
+
+    private static func path(_ value: String) -> Bool {
+        value.hasPrefix("/") && (value == "/" || value.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
+            .allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." })
+    }
+
+    init?(json: String) {
+        guard json.utf8.count <= 8192,
+              let fields = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
+              Set(fields.keys) == ["executable", "arguments", "directory"],
+              let request = try? JSONDecoder().decode(Self.self, from: Data(json.utf8)),
+              Self.path(request.executable), request.executable != "/", Self.path(request.directory),
+              request.arguments.count <= 64,
+              ([request.executable, request.directory] + request.arguments).allSatisfy({ text in
+                  text.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) && $0.properties.generalCategory != .format }
+              }) else { return nil }
+        self = request
+    }
+
+    // Preserve byte identity and argument boundaries even for canonically equivalent Unicode strings.
+    var key: String {
+        let fields = [executable, directory] + arguments
+        return "argv:" + fields.map { Data($0.utf8).base64EncodedString() }.joined(separator: ":")
+    }
+
+    static func fromKey(_ key: String) -> Self? {
+        guard key.hasPrefix("argv:"), key.utf8.count <= 12000 else { return nil }
+        let parts = key.dropFirst(5).split(separator: ":", omittingEmptySubsequences: false)
+        let values = parts.compactMap { Data(base64Encoded: String($0)).flatMap { String(data: $0, encoding: .utf8) } }
+        guard values.count == parts.count, values.count >= 2 else { return nil }
+        let fields: [String: Any] = ["executable": values[0], "directory": values[1], "arguments": Array(values.dropFirst(2))]
+        guard let data = try? JSONSerialization.data(withJSONObject: fields, options: .withoutEscapingSlashes),
+              let request = Self(json: String(decoding: data, as: UTF8.self)), request.key == key else { return nil }
+        return request
+    }
+
+    var display: String {
+        let command = ([executable] + arguments).map { $0.debugDescription }.joined(separator: " ")
+        return "\(command)\nIn: \(directory.debugDescription)"
+    }
+}
+
 enum Capability: String, CaseIterable, Codable, Sendable {
     case info = "clawlink.system.info"
     case terminal = "clawlink.terminal.fixed"
@@ -40,7 +87,10 @@ struct Scope: Hashable, Codable, Sendable {
     var command: String? = nil
 
     var requiresConfirmation: Bool {
-        if action == .terminal { return !LocalAction.commands.contains(command ?? "") }
+        if action == .terminal {
+            guard let command else { return true }
+            return !LocalAction.commands.contains(command) && CommandRequest.fromKey(command) == nil
+        }
         return action.requiresConfirmation
     }
 }
@@ -49,8 +99,18 @@ struct LocalAction {
     let scope: Scope
     let fields: [String: String]
     let description: String
+    private(set) var invocation: CommandRequest?
 
     init?(_ request: BridgeInvokeRequest) {
+        if request.command == CommandRequest.route {
+            guard let raw = request.paramsJSON, let command = CommandRequest(json: raw),
+                  CommandRequest.fromKey(command.key) != nil else { return nil }
+            invocation = command
+            fields = [:]
+            scope = Scope(action: .terminal, command: command.key)
+            description = command.display
+            return
+        }
         guard let action = Capability(rawValue: request.command) else { return nil }
         let raw = request.paramsJSON ?? "{}"
         guard raw.utf8.count <= 65536,

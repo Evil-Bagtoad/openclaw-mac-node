@@ -16,7 +16,7 @@ extension LookupPrompt {
 
 @MainActor final class PermissionGate: ObservableObject {
     enum Mode: String, CaseIterable { case never = "Never", ask = "Ask every time", always = "Always allow" }
-    enum Answer { case deny, once, quarterHour }
+    enum Answer { case deny, once, quarterHour, session, always, block }
     struct Grant {
         let names: Set<String>?
         let end: ContinuousClock.Instant?
@@ -29,6 +29,11 @@ extension LookupPrompt {
     @Published private(set) var logError: String?
     @Published private(set) var rules = [Scope: Mode]()
     @Published private(set) var temporaryRules = [Scope: Grant]()
+    @Published private(set) var allCommandsUntil: ContinuousClock.Instant?
+    @Published private(set) var askForNewCommands = false
+    @Published private(set) var commandContext = UUID()
+    private var allCommandsTimer: Task<Void, Never>?
+    private var usingOverride = false
     @Published private(set) var folders = [String: SelectedFolder]()
     @Published var actionError: String?
     private let native: any ActionBackend
@@ -60,7 +65,7 @@ extension LookupPrompt {
 
     func bind(_ url: URL, fresh: Bool = false) {
         connection(false)
-        rules = [:]; folders = [:]
+        rules = [:]; folders = [:]; askForNewCommands = false
         origin = url.absoluteString
         if !fresh, let data = store.dictionary(forKey: key), data["origin"] as? String == origin,
            let id = store.string(forKey: key + ".id"), UUID(uuidString: id) != nil,
@@ -68,6 +73,7 @@ extension LookupPrompt {
            let saved = Mode(rawValue: raw), let names = data["blocked"] as? [String],
            names.allSatisfy(Lookup.valid) {
             pairing = id; mode = saved; blocked = Set(names)
+            askForNewCommands = data["askForNewCommands"] as? Bool ?? false
             if let savedRules = data["capabilities"] as? [String: String] {
                 for (name, value) in savedRules {
                     guard let action = Capability(rawValue: name), !action.isFile, action != .terminal,
@@ -76,7 +82,7 @@ extension LookupPrompt {
                 }
             }
             if let commands = data["commands"] as? [String: String] {
-                for (command, value) in commands where LocalAction.commands.contains(command) {
+                for (command, value) in commands where LocalAction.commands.contains(command) || CommandRequest.fromKey(command) != nil {
                     rules[Scope(action: .terminal, command: command)] = Mode(rawValue: value) ?? .never
                 }
             }
@@ -96,7 +102,7 @@ extension LookupPrompt {
             } else { savedRules[scope.action.rawValue] = value.rawValue }
         }
         store.set(["origin": origin, "pairing": pairing, "mode": mode.rawValue, "capabilities": savedRules, "commands": commands,
-                   "blocked": blocked.sorted()] as [String: Any], forKey: key)
+                   "askForNewCommands": askForNewCommands, "blocked": blocked.sorted()] as [String: Any], forKey: key)
     }
 
     func beginRevocation() {
@@ -107,7 +113,7 @@ extension LookupPrompt {
     func forget() {
         beginRevocation()
         store.removeObject(forKey: key); store.removeObject(forKey: key + ".id")
-        connection(false); origin = ""; mode = .never; blocked = []
+        connection(false); origin = ""; mode = .never; blocked = []; askForNewCommands = false
         rules = [:]; folders = [:]
     }
 
@@ -115,7 +121,7 @@ extension LookupPrompt {
         beginRevocation()
         permit?.revoke(); permit = nil
         native.stop()
-        revision += 1; current = nil; activeScope = nil; prompt.dismiss()
+        revision += 1; current = nil; activeScope = nil; usingOverride = false; prompt.dismiss()
     }
 
     private func invalidate(global: Bool = false) {
@@ -130,14 +136,51 @@ extension LookupPrompt {
     }
 
     private func endSessions() {
+        commandContext = UUID()
+        allCommandsTimer?.cancel(); allCommandsTimer = nil; allCommandsUntil = nil
         for timer in timers.values { timer.cancel() }
         timers.removeAll(); temporaryRules.removeAll()
     }
 
     func revokeAll() {
         beginRevocation()
-        rules = [:]; mode = .never; save()
+        rules = [:]; mode = .never; askForNewCommands = false; save()
         endSessions(); invalidate(global: true); folders = [:]
+    }
+
+    var commandKeys: [String] {
+        let saved = rules.keys.compactMap { $0.action == .terminal ? $0.command : nil }
+        return LocalAction.commands + saved.filter { !LocalAction.commands.contains($0) }.sorted()
+    }
+
+    func setNewCommandPrompts(_ enabled: Bool) {
+        askForNewCommands = enabled
+        if activeScope?.action == .terminal { interrupt() }
+        save()
+    }
+
+    func allowAllCommands(minutes: Int, context: UUID) {
+        guard online, context == commandContext, [5, 30, 60].contains(minutes), allCommandsUntil == nil else { return }
+        let end = now() + .seconds(minutes * 60)
+        allCommandsUntil = end
+        allCommandsTimer = Task { [weak self] in
+            do { try await Task.sleep(until: end, clock: .continuous) } catch { return }
+            guard let self, !Task.isCancelled, self.allCommandsUntil == end else { return }
+            self.endAllCommands()
+        }
+    }
+
+    func endAllCommands() {
+        guard allCommandsUntil != nil else { return }
+        commandContext = UUID()
+        allCommandsTimer?.cancel(); allCommandsTimer = nil; allCommandsUntil = nil
+        if usingOverride { interrupt() }
+    }
+
+    func removeCommand(_ scope: Scope) {
+        guard scope.action == .terminal else { return }
+        configure(scope, .never)
+        rules.removeValue(forKey: scope); save()
     }
 
     func addFolder(_ url: URL) throws {
@@ -155,6 +198,7 @@ extension LookupPrompt {
     }
 
     func configure(_ scope: Scope, _ value: Mode) {
+        if scope.action == .terminal { endAllCommands() }
         if activeScope == scope { native.beginRevocation() }
         timers.removeValue(forKey: scope)?.cancel(); temporaryRules[scope] = nil
         rules[scope] = value == .always && scope.requiresConfirmation ? .ask : value
@@ -165,13 +209,20 @@ extension LookupPrompt {
     func allowTemporarily(_ scope: Scope, minutes: Int?) {
         guard online, !scope.requiresConfirmation else { return }
         configure(scope, .never)
+        scheduleGrant(scope, minutes: minutes)
+    }
+
+    private func scheduleGrant(_ scope: Scope, minutes: Int?) {
+        timers.removeValue(forKey: scope)?.cancel()
         let end = minutes.map { now().advanced(by: .seconds($0 * 60)) }
         temporaryRules[scope] = Grant(names: nil, end: end)
         if let end {
             timers[scope] = Task { [weak self] in
                 do { try await Task.sleep(until: end, clock: .continuous) } catch { return }
                 guard !Task.isCancelled else { return }
-                self?.configure(scope, .never)
+                guard let self, self.temporaryRules[scope]?.end == end else { return }
+                self.timers[scope] = nil; self.temporaryRules[scope] = nil
+                if self.activeScope == scope && !self.usingOverride { self.interrupt() }
             }
         }
     }
@@ -182,7 +233,7 @@ extension LookupPrompt {
 
     func select(_ value: Mode) {
         permit?.beginRevocation()
-        mode = value; save(); invalidate()
+        mode = value; save(); endAllCommands(); invalidate()
     }
     func setBlocked(_ name: String, _ deny: Bool) {
         guard Lookup.valid(name) else { return }
@@ -219,19 +270,21 @@ extension LookupPrompt {
     func invoke(_ request: BridgeInvokeRequest) async -> BridgeInvokeResponse {
         let names = Lookup.validated(request)
         func reply(_ payload: String? = nil, outcome: AccessLog.Outcome = .denied) -> BridgeInvokeResponse {
-            let title = request.command == "system.which" ? "Executable lookup" : (Capability(rawValue: request.command)?.title ?? "Unknown request")
+            let category = request.command == CommandRequest.route ? Capability.terminal : Capability(rawValue: request.command)
+            let title = request.command == "system.which" ? "Executable lookup" : (category?.title ?? "Unknown request")
             let event = AccessLog.Event(time: Date(), outcome: payload == nil ? outcome : .completed, count: names?.count ?? 0, action: title)
             do { try log.append(event); refreshLog() }
             catch { logError = "Saving activity: \(error.localizedDescription)" }
             return .init(id: request.id, ok: payload != nil, payloadJSON: payload)
         }
+        if let end = allCommandsUntil, now() >= end { endAllCommands() }
         guard online, current == nil, !Task.isCancelled else { return reply() }
         let budget = min(request.timeoutMs ?? 15000, 15000)
         guard budget > 500 else { return reply() }
         let deadline = now().advanced(by: .milliseconds(budget - 500))
         let stamp = revision
         current = request.id
-        defer { if stamp == revision { current = nil; permit = nil; activeScope = nil } }
+        defer { if stamp == revision { current = nil; permit = nil; activeScope = nil; usingOverride = false } }
         func valid() -> Bool {
             stamp == revision && online && !Task.isCancelled && now() < deadline
         }
@@ -241,14 +294,34 @@ extension LookupPrompt {
             activeScope = scope
             let folder = scope.folder.flatMap { folders[$0] }
             guard !scope.action.isFile || folder != nil else { return reply() }
-            let rule = rules[scope] ?? .never
-            let temporary = temporaryRules[scope]
-            let cutoff = min(temporary?.end ?? deadline, deadline)
+            let temporary = temporaryRules[scope].flatMap { grant in
+                (grant.end.map { now() < $0 } ?? true) ? grant : nil
+            }
+            let fallback: Mode = action.invocation != nil && askForNewCommands ? .ask : .never
+            let saved = rules[scope] ?? fallback
+            let independent = saved == .always || (temporary != nil && (temporary?.end ?? deadline) >= min(allCommandsUntil ?? deadline, deadline))
+            let overrideEnd = scope.action == .terminal && !independent ? allCommandsUntil : nil
+            usingOverride = overrideEnd != nil
+            let rule: Mode = usingOverride || temporary != nil ? .always : saved
+            let cutoff = min(overrideEnd ?? temporary?.end ?? deadline, deadline)
             if rule == .ask {
                 let approvalEnd = scope.action == .microphone ? cutoff - .milliseconds(3250) : cutoff
                 guard now() < approvalEnd else { return reply() }
                 let answer = await prompt.ask(origin, [action.description], until: approvalEnd, action: scope.action)
-                guard answer == .once, valid(), now() < approvalEnd else { return reply() }
+                guard valid(), now() < approvalEnd else { return reply() }
+                if scope.action == .terminal {
+                    switch answer {
+                    case .deny: return reply()
+                    case .once: break
+                    case .always, .block:
+                        rules[scope] = answer == .block ? .never : .always
+                        save()
+                        if answer == .block { return reply() }
+                    case .quarterHour, .session:
+                        rules[scope] = .ask; save()
+                        scheduleGrant(scope, minutes: answer == .session ? nil : 15)
+                    }
+                } else if answer != .once { return reply() }
             } else {
                 guard !scope.requiresConfirmation, rule == .always || temporary != nil else { return reply() }
             }
@@ -266,19 +339,24 @@ extension LookupPrompt {
                 return reply(outcome: .failed)
             }
         }
-        guard let names, names.allSatisfy({ !blocked.contains($0.lowercased()) }) else { return reply() }
+        guard let names else { return reply() }
+        let excluded = names.contains { blocked.contains($0.lowercased()) }
+        guard !excluded || allCommandsUntil != nil else { return reply() }
         let covered = grant.map { g in
             (g.end.map { now() < $0 } ?? true) && (g.names.map { $0.isSuperset(of: names) } ?? true)
         } ?? false
         var extend = false
-        if !covered && mode != .always {
+        let independent = !excluded && (mode == .always || (covered && (grant?.end ?? deadline) >= min(allCommandsUntil ?? deadline, deadline)))
+        let overrideEnd = independent ? nil : allCommandsUntil
+        usingOverride = overrideEnd != nil
+        if !usingOverride && !covered && mode != .always {
             guard mode == .ask else { return reply() }
             let answer = await prompt.ask(origin, names, until: deadline)
-            guard valid(), answer != .deny else { return reply() }
+            guard valid(), answer == .once || answer == .quarterHour else { return reply() }
             extend = answer == .quarterHour
         }
         guard valid() else { return reply() }
-        let cutoff = covered ? min(deadline, grant?.end ?? deadline) : deadline
+        let cutoff = min(deadline, overrideEnd ?? (covered ? grant?.end : nil) ?? deadline)
         let ticket = LookupPermit(until: cutoff, now: now)
         permit = ticket
         let resolved = await Lookup.resolve(names, permit: ticket, probe: probe, afterProbe: afterProbe)

@@ -16,7 +16,9 @@ server.on('connection', socket => {
     ['clawlink.file.read', file],
     ['clawlink.file.delete', file, data => assert.deepEqual(data, {})],
     ['clawlink.terminal.fixed', {command: '/usr/bin/uname -m'}, data => assert.match(data.stdout.trim(), /^(arm64|x86_64)$/)],
-    lookup];
+    lookup,
+    ['clawlink.command.run', {executable: '/usr/bin/printf', arguments: ['%s', 'hello world'], directory: '/'},
+      data => assert.equal(data.stdout, 'hello world')]];
   let index = 0;
   let cancelDeadline;
   const request = () => {
@@ -41,6 +43,7 @@ server.on('connection', socket => {
     if (method === 'connect') {
       assert.equal(params.role, 'node');
       assert.ok(params.commands.includes('system.which'));
+      assert.ok(params.commands.includes('clawlink.command.run'));
       send({ type: 'res', id, ok: true, payload: {
         type: 'hello-ok', protocol: params.maxProtocol, server: { version: 'test', connId: 'test' },
         features: { methods: ['node.invoke.result'], events: ['node.invoke.request', 'node.invoke.cancel'], capabilities: [] },

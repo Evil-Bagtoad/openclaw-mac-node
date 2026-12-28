@@ -29,6 +29,7 @@ struct ClawLinkApp: App {
                     })).toggleStyle(.switch)
                 }
                 if model.endpoint != nil {
+                    CommandControls(gate: model.gate)
                     ScrollView { PermissionView(gate: model.gate) }.frame(height: 300)
                     Button("Revoke all permissions", role: .destructive) { model.gate.revokeAll() }
                 }
@@ -122,7 +123,7 @@ struct ClawLinkApp: App {
                 if link != nil { gate.bind(url, fresh: true) }
                 let options = GatewayConnectOptions(role: "node", scopes: [], scopesAreExplicit: true,
                     caps: ["system", "camera", "screen", "clawlink"],
-                    commands: ["system.which"] + Capability.allCases.map(\.rawValue), permissions: [:], clientId: "openclaw-macos",
+                    commands: ["system.which", CommandRequest.route] + Capability.allCases.map(\.rawValue), permissions: [:], clientId: "openclaw-macos",
                     clientMode: "node", clientDisplayName: "ClawLink Mac", deviceIdentityProfile: .node,
                     allowStoredDeviceAuth: bootstrap == nil, deviceAuthGatewayID: url.absoluteString)
                 try await session.connect(url: url, bootstrapToken: bootstrap, connectOptions: options, sessionBox: nil,

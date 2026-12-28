@@ -134,13 +134,24 @@ private struct GuideTopic {
             "Choose Allow once for the request you expect."
         ], examples: [], result: "Each approval covers one click, one arrow key or the current clipboard text."),
         .init(goal: "Choose which commands can run", steps: [
-            "Open Commands and find the exact command below. Each starts at Never. Choose Ask every time to review each request and Allow once to share one result.",
-            "For repeated checks, choose a duration, Until disconnect or Always allow. To stop one command, choose Never or click Revoke beside its timer."
+            "Turn on Ask about new commands. Your administrator also needs to approve runtime commands on the Gateway. Check the server, program, arguments and working folder in each prompt.",
+            "Choose Allow once or Deny once for this request. For repeated requests, choose Allow for 15 min, Until disconnect, Always allow or Always deny. Saved rules store the command and folder on this Mac. Use one-time decisions for private text.",
+            "Find saved choices under Commands. Choose Never to block a command, Ask every time to review it again, or Forget rule to use the new-command setting. Use Revoke to stop a timer early.",
+            "Approval and execution share up to 14.5 seconds. Successful commands share up to 64 KiB of standard output. A nonzero exit status or larger output counts as a failure. Error output stays private.",
+            "The three built-in checks below also have individual rules. A program can access files and start other programs with your account permissions. Review the command and trust its working folder before approving it."
         ], examples: [
             .init("terminal", "/usr/bin/sw_vers", "Share your macOS version and build."),
             .init("terminal", "/usr/bin/uptime", "Share running time, user count and system load."),
             .init("terminal", "/usr/bin/uname -m", "Share the processor architecture, such as arm64.")
-        ], result: "Each rule covers the exact program and arguments shown. All other commands are denied."),
+        ], result: "Changing an argument or the working folder creates a different request."),
+        .init(goal: "Allow every command for a short time", steps: [
+            "Check the paired server. Everyone who can send command requests through it shares this access. Commands can read or change files outside your selected folders.",
+            "Choose Allow all commands temporarily… and select 5, 30 or 60 minutes. Confirm on this Mac. This pauses command prompts and blocks, including which exclusions.",
+            "Choose Stop now to restore your rules early. Disconnecting also ends this access. Existing timers keep counting down."
+        ], examples: [
+            .init("timer", "4m 05s remaining", "Check how long the override will last."),
+            .init("stop.circle", "Stop now", "Return to your saved command rules.")
+        ], result: "Your saved rules resume when time runs out. Changes already made and programs started by commands can persist."),
         .init(goal: "Receive a notification", steps: [
             "Under Mac permissions, use the shield beside Notifications to set up alerts.",
             "Choose Ask every time to review the title and message, a temporary option for a short session, or Always allow for future alerts."
@@ -179,6 +190,11 @@ private struct GlossaryEntry {
         .init("Allowed: completed, result withheld", "The action finished, but ClawLink kept the result on this Mac. Check any file changes before trying again."),
         .init("Allowed: failed", "The action ran into an error. Check the message in ClawLink before retrying."),
         .init("Always allow", "ClawLink remembers this choice for the pairing, including after you quit."),
+        .init("Always deny", "Save Never for this command and folder."),
+        .init("Ask every time", "Review each matching request on your Mac."),
+        .init("Forget rule", "Use the Ask about new commands setting for this request next time."),
+        .init("Revoke", "End a temporary grant now. A command approved in a prompt returns to Ask every time. A timer set from its menu returns to Never."),
+        .init("Until disconnect", "Allow matching requests for the current connection."),
         .init("Arguments", "Extra instructions after a program name. For example, -m tells uname to report the processor architecture."),
         .init("Denied", "ClawLink declined the request. Reasons include your choice, a rule, a timeout, a busy app or invalid details."),
         .init("Executable", "A program such as git. Its path is the location of the program on your Mac."),
