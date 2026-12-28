@@ -7,11 +7,10 @@ struct ClawLinkApp: App {
     var body: some Scene {
         MenuBarExtra("ClawLink", systemImage: model.online ? "link.circle.fill" : "link.circle") {
             VStack(alignment: .leading, spacing: 14) {
-                Label("ClawLink  /  Node only", systemImage: "desktopcomputer").font(.headline)
+                Label("ClawLink", systemImage: "desktopcomputer").font(.headline)
                 Text(model.status).foregroundStyle(model.online ? Color.green : Color.secondary)
                 if let host = model.endpoint?.host { Text(host).font(.caption) }
                 Divider()
-                Text("Executable lookup only. No shell, screen or operator access.").font(.callout)
                 if model.endpoint == nil && !model.active {
                     SecureField("Private Tailscale join URL", text: $model.input)
                     if let link = Invitation.parse(model.input) {
@@ -24,6 +23,7 @@ struct ClawLinkApp: App {
                     })).toggleStyle(.switch)
                 }
                 if model.endpoint != nil { PermissionView(gate: model.gate) }
+                ActivityView(gate: model.gate)
                 HStack {
                     if model.endpoint != nil { Button("Forget pairing") { model.forget() } }
                     Spacer()
@@ -44,7 +44,7 @@ struct ClawLinkApp: App {
     private var task: Task<Void, Never>?
     private var generation = 0
     private let prepared: Bool
-    let gate = PermissionGate()
+    let gate = PermissionGate(log: .local)
 
     init() {
         if let endpoint { gate.bind(endpoint) }

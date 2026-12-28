@@ -25,6 +25,43 @@ private final class Probes: Sendable {
 }
 
 final class LinkTests: XCTestCase {
+    private func testLog() throws -> AccessLog {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        addTeardownBlock { try FileManager.default.removeItem(at: folder) }
+        return AccessLog(file: folder.appending(path: "access.txt"))
+    }
+
+    @MainActor func testFullHistoryAndPreview() async throws {
+        let log = try testLog()
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        let gate = PermissionGate(log: log, store: store, probe: { _ in true })
+        gate.bind(try XCTUnwrap(URL(string: "wss://test.ts.net")))
+        gate.connection(true)
+        let request = BridgeInvokeRequest(id: "1", command: "system.which", paramsJSON: #"{"bins":["private-name"]}"#)
+        for _ in 0..<65 { _ = await gate.invoke(request) }
+        gate.select(.always)
+        _ = await gate.invoke(request)
+        gate.forget()
+        let reopened = PermissionGate(log: log, store: store)
+        XCTAssertEqual(reopened.events.count, 10)
+        XCTAssertEqual(reopened.events.map(\.allowed), [true] + Array(repeating: false, count: 9))
+        let output = log.file.deletingLastPathComponent().appending(path: "export.txt")
+        try await log.export(to: output)
+        let text = try String(contentsOf: output, encoding: .utf8)
+        XCTAssertEqual(text, try String(contentsOf: log.file, encoding: .utf8))
+        XCTAssertEqual(text.split(separator: "\n").count, 66)
+        XCTAssertTrue(text.hasSuffix("Executable lookup | Allowed | Names: 1\n"))
+        XCTAssertFalse(text.contains("private-name"))
+        try FileManager.default.removeItem(at: log.file)
+        reopened.refreshLog(); XCTAssertTrue(reopened.events.isEmpty)
+        _ = await reopened.invoke(request)
+        XCTAssertEqual(try log.latest().count, 1)
+        XCTAssertEqual(try String(contentsOf: output, encoding: .utf8), text)
+    }
+
     func testOrigin() throws {
         let link = try XCTUnwrap(Invitation.parse("https://mac.example.ts.net:8443/j/abcdefghijklmnopqrstuv"))
         XCTAssertNil(Invitation.parse("https://mac.example.ts.net/j/test"))
@@ -50,7 +87,7 @@ final class LinkTests: XCTestCase {
         let url = try XCTUnwrap(URL(string: "wss://test.ts.net"))
         let request = BridgeInvokeRequest(id: "1", command: "system.which", paramsJSON: #"{"bins":["ls","git"]}"#)
         let spy = Probes()
-        let gate = PermissionGate(store: store, now: { spy.clock.withLock { $0 } }, probe: { _ in spy.hit() })
+        let gate = PermissionGate(log: try testLog(), store: store, now: { spy.clock.withLock { $0 } }, probe: { _ in spy.hit() })
         gate.bind(url); gate.connection(true)
         func check(_ expected: Bool, line: UInt = #line) async {
             let before = spy.count
@@ -69,7 +106,7 @@ final class LinkTests: XCTestCase {
         gate.bind(url); gate.connection(true); await check(false)
         gate.setBlocked("git", false); await check(true)
         gate.bind(url, fresh: true); gate.connection(true); await check(false)
-        gate.forget(); XCTAssertTrue(gate.events.isEmpty)
+        gate.forget(); XCTAssertFalse(gate.events.isEmpty)
     }
 
     @MainActor func testRevocationDuringLookup() async throws {
@@ -82,7 +119,7 @@ final class LinkTests: XCTestCase {
             let spy = Probes()
             let (started, signal) = AsyncStream<Void>.makeStream()
             let (release, resume) = AsyncStream<Void>.makeStream()
-            let gate = PermissionGate(store: store, now: { spy.clock.withLock { $0 } }, afterProbe: {
+            let gate = PermissionGate(log: try testLog(), store: store, now: { spy.clock.withLock { $0 } }, afterProbe: {
                 if spy.count == 1 { signal.finish(); for await _ in release {} }
             }, probe: { _ in spy.hit() })
             gate.bind(url, fresh: true); gate.connection(true); gate.select(.always)
@@ -121,7 +158,7 @@ final class LinkTests: XCTestCase {
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { store.removePersistentDomain(forName: suite) }
         let spy = Probes(), prompt = FakePrompt()
-        let gate = PermissionGate(store: store, prompt: prompt, probe: { _ in spy.hit() })
+        let gate = PermissionGate(log: try testLog(), store: store, prompt: prompt, probe: { _ in spy.hit() })
         gate.bind(try XCTUnwrap(URL(string: "wss://test.ts.net")))
         let request = BridgeInvokeRequest(id: "1", command: "system.which", paramsJSON: #"{"bins":["ls"]}"#)
         let other = BridgeInvokeRequest(id: "2", command: "system.which", paramsJSON: #"{"bins":["git"]}"#)

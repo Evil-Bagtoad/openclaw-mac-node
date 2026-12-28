@@ -81,17 +81,60 @@ struct PermissionView: View {
                 }
             }.frame(maxHeight: 88)
         }
-        DisclosureGroup("Activity (\(gate.events.count))") {
+        Button("Revoke all permissions", role: .destructive) { gate.select(.never) }
+    }
+}
+
+struct ActivityView: View {
+    @ObservedObject var gate: PermissionGate
+    @State private var exporting = false
+    @State private var status: String?
+
+    var body: some View {
+        if let error = gate.logError { Text(error).foregroundStyle(.red).font(.caption) }
+        DisclosureGroup("Activity · Latest 10") {
             ScrollView {
                 ForEach(gate.events) { event in
                     HStack {
-                        Text(event.time, style: .time); Spacer()
-                        Text(event.allowed ? "Allowed" : "Denied"); Text("\(event.count) names")
+                        Text(event.time, format: .dateTime.month().day().hour().minute()); Spacer()
+                        Text(event.allowed ? "Allowed" : "Denied"); Text(event.count == 1 ? "1 name" : "\(event.count) names")
                     }
                 }
             }.frame(maxHeight: 88)
-            Button("Clear history") { gate.clear() }
+            HStack {
+                Button("Export full log…") { export() }.disabled(exporting || gate.events.isEmpty && gate.logError == nil)
+                Spacer()
+                Button {
+                    do {
+                        try gate.log.prepare()
+                        let file = gate.log.file
+                        if FileManager.default.fileExists(atPath: file.path) {
+                            NSWorkspace.shared.activateFileViewerSelecting([file])
+                        } else if !NSWorkspace.shared.open(file.deletingLastPathComponent()) {
+                            status = "Finder could not open the log folder."
+                        }
+                    } catch { status = error.localizedDescription }
+                } label: { Label("Show in Finder", systemImage: "folder") }.help("Reveal access.txt in Finder")
+            }
+            Text("To delete history, move this file to Trash:").font(.caption)
+            Text(verbatim: (gate.log.file.path as NSString).abbreviatingWithTildeInPath)
+                .font(.caption.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            if let status { Text(status).font(.caption) }
         }
-        Button("Revoke all permissions", role: .destructive) { gate.select(.never) }
+        .onAppear { gate.refreshLog() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in gate.refreshLog() }
+    }
+
+    private func export() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "ClawLink-access.txt"
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let target = panel.url else { return }
+        exporting = true; status = "Exporting…"
+        Task {
+            defer { exporting = false }
+            do { try await gate.log.export(to: target); status = "Exported \(target.lastPathComponent)" }
+            catch { status = "Export failed: \(error.localizedDescription)" }
+        }
     }
 }

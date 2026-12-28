@@ -10,11 +10,6 @@ import OpenClawKit
 @MainActor final class PermissionGate: ObservableObject {
     enum Mode: String, CaseIterable { case never = "Never", ask = "Ask every time", always = "Always allow" }
     enum Answer { case deny, once, quarterHour }
-    struct Event: Identifiable {
-        let id = UUID(), time = Date()
-        let allowed: Bool
-        let count: Int
-    }
     struct Grant {
         let names: Set<String>?
         let end: ContinuousClock.Instant?
@@ -23,7 +18,9 @@ import OpenClawKit
     @Published private(set) var blocked = Set<String>()
     @Published private(set) var grant: Grant?
     @Published private(set) var online = false
-    @Published private(set) var events = [Event]()
+    @Published private(set) var events = [AccessLog.Event]()
+    @Published private(set) var logError: String?
+    let log: AccessLog
     private let store: UserDefaults
     private let now: @Sendable () -> ContinuousClock.Instant
     private let probe: @Sendable (String) -> Bool
@@ -37,12 +34,13 @@ import OpenClawKit
     private var expiry: Task<Void, Never>?
     private let key = "ClawLink.lookup.v1"
 
-    init(store: UserDefaults = .standard, now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
+    init(log: AccessLog, store: UserDefaults = .standard, now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
          prompt: any LookupPrompt = ApprovalPanel(),
          afterProbe: (@Sendable () async -> Void)? = nil,
          probe: @escaping @Sendable (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }) {
-        self.afterProbe = afterProbe
+        self.log = log; self.afterProbe = afterProbe
         self.store = store; self.now = now; self.prompt = prompt; self.probe = probe
+        refreshLog()
     }
 
     func bind(_ url: URL, fresh: Bool = false) {
@@ -67,7 +65,7 @@ import OpenClawKit
     }
 
     func forget() {
-        connection(false); clear(); origin = ""; mode = .never; blocked = []
+        connection(false); origin = ""; mode = .never; blocked = []
         store.removeObject(forKey: key); store.removeObject(forKey: key + ".id")
     }
 
@@ -111,13 +109,17 @@ import OpenClawKit
         }
     }
 
-    func clear() { events.removeAll() }
+    func refreshLog() {
+        do { events = try log.latest() }
+        catch { events = []; logError = "Reading activity: \(error.localizedDescription)" }
+    }
 
     func invoke(_ request: BridgeInvokeRequest) async -> BridgeInvokeResponse {
         let names = Lookup.validated(request)
         func reply(_ payload: String? = nil) -> BridgeInvokeResponse {
-            events.insert(Event(allowed: payload != nil, count: names?.count ?? 0), at: 0)
-            if events.count > 50 { events.removeLast() }
+            let event = AccessLog.Event(time: Date(), allowed: payload != nil, count: names?.count ?? 0)
+            do { try log.append(event); refreshLog() }
+            catch { logError = "Saving activity: \(error.localizedDescription)" }
             return .init(id: request.id, ok: payload != nil, payloadJSON: payload)
         }
         guard online, current == nil, let names, !Task.isCancelled,
