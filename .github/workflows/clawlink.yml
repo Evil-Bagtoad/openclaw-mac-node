@@ -108,3 +108,22 @@ jobs:
           name: ClawLink
           path: ClawLink.zip
           retention-days: 3
+      - name: Download uploaded test package
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: ClawLink
+          path: ${{ runner.temp }}/clawlink-download
+      - name: Verify downloaded archive and restored app
+        shell: bash
+        run: |
+          archive="$RUNNER_TEMP/clawlink-download/ClawLink.zip"
+          cmp ClawLink.zip "$archive"
+          unzip -tq "$archive"
+          restored="$(mktemp -d)"
+          ditto -x -k "$archive" "$restored"
+          app="$restored/ClawLink.app"
+          codesign --verify --deep --strict "$app"
+          test "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" = local.clawlink.mac
+          test -x "$app/Contents/MacOS/ClawLink"
+          lipo "$app/Contents/MacOS/ClawLink" -verify_arch arm64
+          cmp ClawLink.app/Contents/MacOS/ClawLink "$app/Contents/MacOS/ClawLink"
