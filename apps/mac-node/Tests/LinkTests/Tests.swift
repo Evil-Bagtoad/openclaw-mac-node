@@ -45,6 +45,15 @@ private final class Probes: Sendable {
 }
 
 final class LinkTests: XCTestCase {
+    func testRemainingTime() {
+        XCTAssertEqual(remainingTime(.seconds(245)), "4m 05s remaining")
+        XCTAssertEqual(remainingTime(.seconds(3600)), "60m 00s remaining")
+        XCTAssertEqual(remainingTime(.milliseconds(59999)), "1m 00s remaining")
+        XCTAssertEqual(remainingTime(.milliseconds(1)), "0m 01s remaining")
+        XCTAssertEqual(remainingTime(.zero), "0m 00s remaining")
+        XCTAssertEqual(remainingTime(.seconds(-1)), "0m 00s remaining")
+    }
+
     private func makeLog() throws -> AccessLog {
         let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)

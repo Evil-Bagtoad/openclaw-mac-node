@@ -3,6 +3,12 @@ import AppKit
 import AVFoundation
 import UserNotifications
 
+func remainingTime(_ duration: Duration) -> String {
+    let parts = max(.zero, duration).components
+    let seconds = parts.seconds + (parts.attoseconds > 0 ? 1 : 0)
+    return String(format: "%lldm %02llds remaining", seconds / 60, seconds % 60)
+}
+
 @MainActor final class ApprovalPanel: LookupPrompt {
     typealias Answer = PermissionGate.Answer
     private var pending: CheckedContinuation<Answer, Never>?
@@ -64,8 +70,8 @@ struct PermissionView: View {
         if let grant = gate.grant {
             Text(grant.names == nil ? "Allowing all unblocked names" : "Allowing selected names").bold()
             TimelineView(.periodic(from: .now, by: 1)) { _ in
-                let seconds = grant.end.map { max(0, ContinuousClock.now.duration(to: $0).components.seconds) }
-                Text(seconds.map { "Temporary: \($0)s left" } ?? "Temporary: until disconnect")
+                Text(grant.end.map { remainingTime(ContinuousClock.now.duration(to: $0)) } ?? "Until disconnect")
+                    .monospacedDigit()
             }
             if let names = grant.names {
                 ScrollView { Text(verbatim: names.sorted().joined(separator: ", ")) }.frame(maxHeight: 58)
@@ -139,7 +145,8 @@ struct ScopeRow: View {
             }
             if let grant = gate.temporaryRules[scope] {
                 TimelineView(.periodic(from: .now, by: 1)) { _ in
-                    Text(grant.end.map { "\(max(0, ContinuousClock.now.duration(to: $0).components.seconds))s" } ?? "Session")
+                    Text(grant.end.map { remainingTime(ContinuousClock.now.duration(to: $0)) } ?? "Session")
+                        .font(.caption).monospacedDigit().fixedSize(horizontal: false, vertical: true)
                 }
                 Button("Revoke") { gate.configure(scope, .never) }
             } else {

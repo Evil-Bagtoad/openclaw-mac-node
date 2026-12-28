@@ -7,7 +7,13 @@ struct ClawLinkApp: App {
     var body: some Scene {
         MenuBarExtra("ClawLink", systemImage: model.online ? "link.circle.fill" : "link.circle") {
             VStack(alignment: .leading, spacing: 14) {
-                Label("ClawLink", systemImage: "desktopcomputer").font(.headline)
+                HStack {
+                    Label("ClawLink", systemImage: "desktopcomputer").font(.headline)
+                    Spacer()
+                    Button { ClawLinkHelp.show() } label: {
+                        Image(systemName: "questionmark.circle").font(.title3).frame(width: 26, height: 26)
+                    }.buttonStyle(.plain).accessibilityLabel("ClawLink Help").help("ClawLink Help")
+                }
                 Text(model.status).foregroundStyle(model.online ? Color.green : Color.secondary)
                 if let host = model.endpoint?.host { Text(host).font(.caption) }
                 Divider()

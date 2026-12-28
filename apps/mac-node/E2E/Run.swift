@@ -31,6 +31,16 @@ import OpenClawKit
               let store = UserDefaults(suiteName: UUID().uuidString),
               DeviceIdentityStore.configureStateDirectory(root) else { throw URLError(.badURL) }
         _ = NSApplication.shared
+        ClawLinkHelp.show()
+        guard let help = NSApp.windows.first(where: { $0.title == "ClawLink Help" && $0.isVisible }) else {
+            throw NSError(domain: "ClawLinkFixture", code: 2, userInfo: [NSLocalizedDescriptionKey: "Help window failed to open"])
+        }
+        help.close()
+        ClawLinkHelp.show()
+        guard help.isVisible else {
+            throw NSError(domain: "ClawLinkFixture", code: 3, userInfo: [NSLocalizedDescriptionKey: "Help window failed to reopen"])
+        }
+        help.close()
         let log = AccessLog(file: root.appending(path: "history.txt"))
         let prompt = FixturePrompt()
         let gate = PermissionGate(log: log, store: store, prompt: prompt)

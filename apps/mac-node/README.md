@@ -8,6 +8,10 @@ Apple Silicon menu bar app for macOS 15+, using the fork's OpenClawKit. ClawLink
 4. Use Node access to disconnect or reconnect. Quit closes the connection. Relaunch starts off.
 5. Forget pairing removes the local association; ask the administrator to remove the paired device on the Gateway as well.
 
+## Help
+
+Click the circled question mark in the top right to open a local guide, even before pairing. Pick a goal to see steps, annotated examples and the expected result. Open the glossary for menu terms. Examples use sample settings. Both lookup and action timers show minutes and seconds, rounded up to the next whole second (for example, `4m 05s remaining`).
+
 ## Local permissions
 
 After pairing, choose Executable lookup. New and upgraded installations default to Never. The node still advertises `system.which`; the Mac decides every request locally. Rules apply to the paired gateway, not an individual chat user. They cannot change macOS privacy settings or control other running nodes.
