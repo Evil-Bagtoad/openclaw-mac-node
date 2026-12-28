@@ -50,13 +50,13 @@ struct ClawLinkApp: App {
     let gate = PermissionGate(log: .local)
 
     init() {
-        if let endpoint { gate.bind(endpoint) }
         let dir = URL.applicationSupportDirectory.appending(path: "ClawLink")
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
                                                     attributes: [.posixPermissions: 0o700])
             prepared = DeviceIdentityStore.configureStateDirectory(dir)
         } catch { prepared = false }
+        if let endpoint { gate.bind(endpoint) }
     }
 
     func stop() {
