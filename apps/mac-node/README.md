@@ -33,4 +33,4 @@ Activity shows the latest 10 decisions, newest first. **Export full log** saves 
 
 The local file `~/Library/Application Support/ClawLink/Logs/access.txt` grows until you delete it or storage fills. It survives restarts and forgetting a pairing. Choose **Show in Finder** (folder icon) and move `access.txt` to Trash to delete history. The next decision creates a fresh file. Exported copies are separate. A storage error appears in the menu.
 
-The ClawLink workflow runs tests on an Intel Mac, then cross-compiles and verifies the Apple Silicon executable. This does not test launch or pairing on the destination Mac. App state is separate from the official client. No automatic updates.
+The ClawLink workflow runs regression tests, an app launch check and a loopback fixture on a hosted Apple Silicon Mac. It builds and verifies the release executable in a separate build directory. Launch and pairing on the destination Mac require separate verification. App state is separate from the official client. No automatic updates.

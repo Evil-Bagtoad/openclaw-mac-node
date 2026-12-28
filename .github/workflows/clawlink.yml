@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   mac:
-    runs-on: macos-26-intel
+    runs-on: macos-26
     timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
@@ -74,8 +74,10 @@ jobs:
         shell: bash
         run: |
           git diff --exit-code -- Sources/ClawLink/App.swift
-          swift build -c release --arch arm64 --product ClawLink 2>&1 | tee "$RUNNER_TEMP/clawlink-swift.log"
-          echo "ARM_BIN=$(swift build -c release --arch arm64 --show-bin-path)" >> "$GITHUB_ENV"
+          # Keep the shipping binary separate from the native loopback build.
+          release=(--scratch-path "$RUNNER_TEMP/clawlink-release" -c release --arch arm64)
+          swift build "${release[@]}" --product ClawLink 2>&1 | tee "$RUNNER_TEMP/clawlink-swift.log"
+          echo "ARM_BIN=$(swift build "${release[@]}" --show-bin-path)" >> "$GITHUB_ENV"
       - name: Annotate Swift failures
         if: failure()
         run: |
