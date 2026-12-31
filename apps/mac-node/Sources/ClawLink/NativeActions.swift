@@ -87,7 +87,7 @@ enum ActionCompletion: Error { case withheld }
         case .info:
             let system = ProcessInfo.processInfo
             return try encode(["macOS": system.operatingSystemVersionString, "processors": String(system.processorCount)])
-        case .read, .write, .delete:
+        case .browse, .read, .write, .delete:
             guard let folder else { throw POSIXError(.EPERM) }
             let permit = FilePermit(until: deadline, now: now)
             filePermit = permit

@@ -58,6 +58,12 @@ private final class SocketCheck: Sendable {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         try gate.addFolder(folder)
         guard let path = gate.folders.keys.first else { throw CocoaError(.fileNoSuchFile) }
+        var policy = FolderPolicy(); policy.recursive = true
+        try gate.setFolderPolicy(policy, for: path)
+        let nested = folder.appending(path: "project/src")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        try "fixture".write(to: nested.appending(path: ".env.local"), atomically: true, encoding: .utf8)
+        gate.configure(Scope(action: .browse, folder: path), .always)
         try path.write(to: root.appending(path: "selected-path"), atomically: true, encoding: .utf8)
         for action in [Capability.write, .delete, .read] {
             gate.configure(Scope(action: action, folder: path), action == .read ? .always : .ask)
@@ -100,8 +106,8 @@ private final class SocketCheck: Sendable {
         }
         await session.disconnect()
         guard socketCheck.calls.withLock({ $0 }) == 2,
-              try log.latest().reversed().map(\.allowed) == [true, true, true, true, true, true, true, false, true, true],
-              !FileManager.default.fileExists(atPath: folder.appending(path: "sample.txt").path) else { throw CocoaError(.fileReadCorruptFile) }
+              try log.latest().reversed().map(\.allowed) == [true, true, true, true, true, true, false, true, true, true],
+              !FileManager.default.fileExists(atPath: nested.appending(path: "sample.txt").path) else { throw CocoaError(.fileReadCorruptFile) }
         try await log.export(to: root.appending(path: "export.txt"))
     }
 }

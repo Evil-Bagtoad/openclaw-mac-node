@@ -180,6 +180,7 @@ struct PermissionView: View {
         Text("Choose folders for this app session.").font(.caption)
         ForEach(gate.folders.keys.sorted(), id: \.self) { path in
             HStack { Text(verbatim: path).font(.caption); Spacer(); Button("Remove") { gate.removeFolder(path) } }
+            FolderControls(gate: gate, path: path)
             ForEach(Capability.allCases.filter(\.isFile), id: \.self) { action in
                 ScopeRow(gate: gate, scope: Scope(action: action, folder: path))
             }

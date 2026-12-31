@@ -69,6 +69,7 @@ extension LookupPrompt {
     private var allCommandsTimer: Task<Void, Never>?
     private var usingOverride = false
     @Published private(set) var folders = [String: SelectedFolder]()
+    @Published private(set) var folderPolicies = [String: FolderPolicy]()
     @Published var actionError: String?
     private let native: any ActionBackend
     private var activeScope: Scope?
@@ -102,7 +103,7 @@ extension LookupPrompt {
 
     func bind(_ url: URL, fresh: Bool = false) {
         connection(false)
-        rules = [:]; folders = [:]; askForNewCommands = false
+        rules = [:]; folders = [:]; folderPolicies = [:]; askForNewCommands = false
         origin = url.absoluteString
         if !fresh, let data = store.dictionary(forKey: key), data["origin"] as? String == origin,
            let id = store.string(forKey: key + ".id"), UUID(uuidString: id) != nil,
@@ -156,7 +157,7 @@ extension LookupPrompt {
         beginRevocation()
         store.removeObject(forKey: key); store.removeObject(forKey: key + ".id")
         connection(false); origin = ""; mode = .never; blocked = []; askForNewCommands = false
-        rules = [:]; folders = [:]
+        rules = [:]; folders = [:]; folderPolicies = [:]
     }
 
     private func interrupt() {
@@ -192,7 +193,7 @@ extension LookupPrompt {
     func revokeAll() {
         beginRevocation()
         rules = [:]; mode = .never; askForNewCommands = false; save()
-        endSessions(); invalidate(global: true); folders = [:]
+        endSessions(); invalidate(global: true); folders = [:]; folderPolicies = [:]
     }
 
     var commandKeys: [String] {
@@ -237,8 +238,28 @@ extension LookupPrompt {
 
     func addFolder(_ url: URL) throws {
         let folder = try SelectedFolder(url)
-        removeFolder(folder.path)
+        guard folders[folder.path] == nil else { throw POSIXError(.EEXIST) }
+        guard !folderPolicies.contains(where: { $0.value.recursive && folder.path.lowercased().hasPrefix($0.key.lowercased() + "/") }) else {
+            throw FolderError.overlap
+        }
+        folderPolicies[folder.path] = FolderPolicy()
         folders[folder.path] = folder
+    }
+
+    enum FolderError: LocalizedError {
+        case overlap
+        var errorDescription: String? { "Remove the separate child share or turn off Include subfolders on the parent first." }
+    }
+
+    func setFolderPolicy(_ policy: FolderPolicy, for path: String) throws {
+        guard folders[path] != nil else { throw POSIXError(.ENOENT) }
+        if policy.recursive && folders.keys.contains(where: { $0.lowercased().hasPrefix(path.lowercased() + "/") }) {
+            throw FolderError.overlap
+        }
+        guard folderPolicies[path] != policy else { return }
+        revokeDeliveries { $0.scope?.folder == path }
+        if activeScope?.folder == path { interrupt() }
+        folderPolicies[path] = policy
     }
 
     func removeFolder(_ path: String) {
@@ -247,6 +268,7 @@ extension LookupPrompt {
             configure(Scope(action: action, folder: path), .never)
         }
         folders[path] = nil
+        folderPolicies[path] = nil
     }
 
     func configure(_ scope: Scope, _ value: Mode) {
@@ -374,11 +396,15 @@ extension LookupPrompt {
             }
         }
         if request.command != "system.which" {
-            guard let action = LocalAction(request) else { return reply() }
+            guard var action = LocalAction(request) else { return reply() }
             let scope = action.scope
             activeScope = scope
             let folder = scope.folder.flatMap { folders[$0] }
-            guard !scope.action.isFile || folder != nil else { return reply() }
+            if scope.action.isFile {
+                guard let folder, let policy = folderPolicies[folder.path], let name = action.fields["name"],
+                      policy.permits(name, action: scope.action, directory: scope.action == .browse) else { return reply() }
+                action.folderPolicy = policy
+            }
             // A delayed timer for the previous grant must not dismiss a fresh prompt.
             if let end = temporaryRules[scope]?.end, now() >= end {
                 timers.removeValue(forKey: scope)?.cancel()

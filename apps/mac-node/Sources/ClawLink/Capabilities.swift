@@ -51,6 +51,7 @@ struct CommandRequest: Codable, Sendable {
 enum Capability: String, CaseIterable, Codable, Sendable {
     case info = "clawlink.system.info"
     case terminal = "clawlink.terminal.fixed"
+    case browse = "clawlink.folder.list"
     case read = "clawlink.file.read"
     case write = "clawlink.file.write"
     case delete = "clawlink.file.delete"
@@ -65,6 +66,7 @@ enum Capability: String, CaseIterable, Codable, Sendable {
         switch self {
         case .info: "System information"
         case .terminal: "Terminal commands"
+        case .browse: "Browse folders"
         case .read: "Read file"
         case .write: "Write file"
         case .delete: "Delete file"
@@ -77,8 +79,8 @@ enum Capability: String, CaseIterable, Codable, Sendable {
         }
     }
 
-    var isFile: Bool { [.read, .write, .delete].contains(self) }
-    var requiresConfirmation: Bool { ![.info, .notify, .read].contains(self) }
+    var isFile: Bool { [.browse, .read, .write, .delete].contains(self) }
+    var requiresConfirmation: Bool { ![.info, .notify, .read, .browse].contains(self) }
 }
 
 struct Scope: Hashable, Codable, Sendable {
@@ -96,6 +98,7 @@ struct Scope: Hashable, Codable, Sendable {
 }
 
 struct LocalAction {
+    var folderPolicy = FolderPolicy()
     let scope: Scope
     let fields: [String: String]
     let description: String
@@ -136,10 +139,10 @@ struct LocalAction {
             guard keys == ["title", "body"], let title = fields["title"], let body = fields["body"],
                   (1...80).contains(title.count), body.count <= 300 else { return nil }
             description = "Show notification: \(title)\n\(body)"
-        case .read, .write, .delete:
+        case .browse, .read, .write, .delete:
             guard keys == (action == .write ? Set(["folder", "name", "text"]) : Set(["folder", "name"])),
                   let folder = fields["folder"], folder.hasPrefix("/"), let name = fields["name"],
-                  !name.hasPrefix("."), name.wholeMatch(of: /[A-Za-z0-9_+. \-]{1,160}/) != nil else { return nil }
+                  FolderPolicy.components(name, root: action == .browse) != nil else { return nil }
             description = "\(action.title): \(folder)/\(name)" + (fields["text"].map { "\nNew contents:\n\($0)" } ?? "")
         case .input:
             if keys == ["key"], let key = fields["key"], Self.keys.keys.contains(key) {

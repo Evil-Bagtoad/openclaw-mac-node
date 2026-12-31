@@ -111,7 +111,8 @@ private struct GuideTopic {
             .init("terminal", "which git", "Share the location of the git program.")
         ], result: "Running a command requires its own rule."),
         .init(goal: "Share a text file or approve a change", steps: [
-            "Under Folders, choose Add folder… and select a folder just for sharing, such as Documents/Shared. Put small plain text files directly inside it. Select nested folders separately.",
+            "Under Folders, choose Add folder… and select a folder such as Documents/Projects. Turn on Include subfolders to apply its rules to existing and future subfolders. Remove separate child shares before enabling this option.",
+            "Browse folders shares names and types one level at a time. Choose Read file separately for contents. Your Gateway administrator approves each action separately.",
             "Choose a visible subfolder in Documents. Use English letters, digits, spaces and _ + . - in file names. Start with a letter or digit for a simple name like notes.txt.",
             "Choose Read file to share text up to 64 KiB. Allow while open keeps read access for this app session. You can also choose a timer or Ask every time.",
             "Set Write file or Delete file to Ask every time. Check the full path. A write creates a file or replaces its contents with the displayed text. Deletion is permanent.",
@@ -119,7 +120,13 @@ private struct GuideTopic {
         ], examples: [
             .init("folder", "Shared", "Choose the folder that contains your file."),
             .init("doc.text", "Shared/notes.txt", "Check the destination before approving a change.")
-        ], result: "Each folder has separate choices for reading, writing and deleting."),
+        ], result: "Each folder has separate choices for browsing, reading, writing and deleting."),
+        .init(goal: "Exclude a folder or allow one matching file", steps: [
+            "Expand Exclusions and exceptions under your shared folder. Checked protections block matching names at every depth. Turn one off and confirm to change it for this share.",
+            "Enter a relative path like de-learn/private and choose Exclude to block that whole branch. Use *.pem for a suffix at every level. Restrict… blocks just one action there. Remove restores inheritance.",
+            "Enter de-learn/.env.example and choose Except file… to let that file through name filters. Explicit path blocks and parent restrictions take priority. Normal approval rules still apply.",
+            "Restore defaults switches protections on and clears exceptions. Folder rules last for this share. Programs you run have separate access under your Mac account."
+        ], examples: [.init("folder", "Include subfolders", "Share current and future descendants under the same rules.")], result: "ClawLink filters folder listings and file requests using your rules."),
         .init(goal: "Share my screen, a photo or a voice clip", steps: [
             "Choose Screen viewing for a snapshot of the main display, Camera photo for one picture, or Microphone clip for three seconds of sound.",
             "Click the shield beside that action and follow the macOS prompt. Choose Ask every time in ClawLink.",
@@ -185,6 +192,9 @@ private struct GlossaryEntry {
     init(_ term: String, _ meaning: String) { self.term = term; self.meaning = meaning }
 
     static let all: [GlossaryEntry] = [
+        .init("Inheritance", "Subfolders follow the selected folder’s permissions, timers and revocations."),
+        .init("Exclusion", "A local rule that blocks a path or matching names within a share."),
+        .init("File exception", "One exact file can pass a name filter, subject to your other rules."),
         .init("Accessibility", "A macOS permission that lets an app send clicks and keystrokes."),
         .init("Allowed", "You or a saved rule approved the request. Older entries show just this decision."),
         .init("Allowed: cancelled", "An approved request stopped early."),

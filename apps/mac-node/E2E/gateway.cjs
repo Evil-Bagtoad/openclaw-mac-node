@@ -7,7 +7,7 @@ server.on('listening', () => writeFileSync(`${dir}/port`, String(server.address(
 server.on('connection', socket => {
   const send = frame => socket.send(JSON.stringify(frame));
   const event = (event, payload) => send({ type: 'event', event, payload });
-  const file = { folder: require('node:fs').readFileSync(`${dir}/selected-path`, 'utf8'), name: 'sample.txt' };
+  const file = { folder: require('node:fs').readFileSync(`${dir}/selected-path`, 'utf8'), name: 'project/src/sample.txt' };
   const lookup = ['system.which', { bins: ['ls'] }];
   const cases = [lookup, [...lookup, data => assert.match(data.bins.ls, /\/bin\/ls$/)], lookup,
     ['clawlink.system.info', {}, data => assert.ok(data.macOS && Number(data.processors) > 0)],
@@ -19,7 +19,8 @@ server.on('connection', socket => {
     lookup,
     ['clawlink.command.run', {executable: '/usr/bin/printf', arguments: ['%s', 'hello world'], directory: '/'},
       data => assert.equal(data.stdout, 'hello world')],
-    ['clawlink.system.info', {}]];
+    ['clawlink.system.info', {}],
+    ['clawlink.folder.list', {folder:file.folder, name:'project/src'}, data => assert.deepEqual(data, {entries:[]})]];
   let index = 0;
   let cancelDeadline;
   const request = () => {
@@ -45,6 +46,7 @@ server.on('connection', socket => {
       assert.equal(params.role, 'node');
       assert.ok(params.commands.includes('system.which'));
       assert.ok(params.commands.includes('clawlink.command.run'));
+      assert.ok(params.commands.includes('clawlink.folder.list'));
       send({ type: 'res', id, ok: true, payload: {
         type: 'hello-ok', protocol: params.maxProtocol, server: { version: 'test', connId: 'test' },
         features: { methods: ['node.invoke.result'], events: ['node.invoke.request', 'node.invoke.cancel'], capabilities: [] },

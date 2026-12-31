@@ -560,9 +560,9 @@ final class LinkTests: XCTestCase {
         let file = directory.appending(path: "sample.txt")
         try "original".write(to: file, atomically: true, encoding: .utf8)
         let url = try XCTUnwrap(URL(string: "wss://test.ts.net"))
-        for capability in [Capability.read, .write, .delete] {
+        for capability in [Capability.read, .write, .delete, .browse] {
             for cutoff in 1...5 {
-                for change in ["disable", "all", "remove", "disconnect", "forget"] {
+                for change in ["disable", "all", "remove", "disconnect", "forget", "policy"] {
                     let spy = Probes(), prompt = FakePrompt()
                     let (started, signal) = AsyncStream<Void>.makeStream()
                     let release = DispatchSemaphore(value: 0)
@@ -578,7 +578,7 @@ final class LinkTests: XCTestCase {
                     let path = try XCTUnwrap(gate.folders.keys.first)
                     let scope = Scope(action: capability, folder: path)
                     gate.configure(scope, .ask); prompt.answer = .once
-                    var fields = ["folder": path, "name": "sample.txt"]
+                    var fields = ["folder": path, "name": capability == .browse ? "" : "sample.txt"]
                     if capability == .write { fields["text"] = "replacement" }
                     let params = String(decoding: try JSONEncoder().encode(fields), as: UTF8.self)
                     let work = Task {
@@ -590,6 +590,9 @@ final class LinkTests: XCTestCase {
                     case "disable": gate.configure(scope, .never)
                     case "all": gate.revokeAll()
                     case "remove": gate.removeFolder(path)
+                    case "policy":
+                        var policy = FolderPolicy(); policy.exclusions.insert("sample.txt")
+                        try gate.setFolderPolicy(policy, for: path)
                     case "disconnect": gate.connection(false)
                     case "forget": gate.forget()
                     default: XCTFail(change)
@@ -604,6 +607,93 @@ final class LinkTests: XCTestCase {
                 }
             }
         }
+    }
+
+    func testFolderFilters() {
+        var p = FolderPolicy()
+        XCTAssertTrue(p.permits("README.md", action: .read))
+        XCTAssertFalse(p.permits("src/main.py", action: .read))
+        XCTAssertFalse(p.permits("src", action: .browse, directory: true))
+        p.recursive = true
+        XCTAssertTrue(p.permits("src/main.py", action: .read))
+        for path in ["/etc", "src/..", "./src", "src//a", "src/", "src/.env", "src/.ENV.dev", "x/.git/config",
+                     ".ssh/file", "a/id_rsa", "nested/key.PEM", "src/credentials.json", "x/.other", "../outside"] {
+            for action in Capability.allCases.filter(\.isFile) { XCTAssertFalse(p.permits(path, action: action), path) }
+        }
+        p.exclusions = ["src/private", "*.txt"]
+        p.exceptions = ["src/.env.example", "src/private/key.pem", "src/Public.txt"]
+        XCTAssertTrue(p.permits("src/.env.example", action: .read))
+        XCTAssertFalse(p.permits("src/.env.example", action: .browse, directory: true))
+        XCTAssertFalse(p.permits("src/private/key.pem", action: .read))
+        XCTAssertFalse(p.permits("src/PRIVATE/a", action: .write))
+        XCTAssertTrue(p.permits("src/Public.txt", action: .read))
+        XCTAssertFalse(p.permits("src/Other.txt", action: .read))
+        p.restrictions["src"] = [.delete]
+        XCTAssertFalse(p.permits("src/main.py", action: .delete))
+        XCTAssertTrue(p.permits("src/main.py", action: .read))
+        p.disabled.insert(.environment)
+        XCTAssertTrue(p.permits("src/.env.local", action: .read))
+        p.restoreDefaults()
+        XCTAssertFalse(p.permits("src/.env.example", action: .read))
+        XCTAssertFalse(p.permits("src/Public.txt", action: .read))
+        XCTAssertFalse(p.permits("src/main.py", action: .delete))
+    }
+
+    @MainActor func testNestedFolderSharing() async throws {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        let log = try makeLog(), prompt = FakePrompt()
+        let gate = PermissionGate(log: log, store: store, prompt: prompt)
+        gate.bind(try XCTUnwrap(URL(string: "wss://test.ts.net"))); gate.connection(true)
+        let root = log.file.deletingLastPathComponent().appending(path: "Projects")
+        let child = root.appending(path: "de-learn/src")
+        try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+        try gate.addFolder(root)
+        let path = try XCTUnwrap(gate.folders.keys.first)
+        func request(_ action: Capability, _ name: String) async throws -> BridgeInvokeResponse {
+            var fields = ["folder": path, "name": name]
+            if action == .write { fields["text"] = "sample" }
+            let raw = String(decoding: try JSONEncoder().encode(fields), as: UTF8.self)
+            return await gate.invoke(.init(id: UUID().uuidString, command: action.rawValue, paramsJSON: raw))
+        }
+        let name = "de-learn/src/main.py"
+        prompt.answer = .once
+        for action in [Capability.write, .delete] { gate.configure(Scope(action: action, folder: path), .ask) }
+        let denied = try await request(.write, name)
+        XCTAssertFalse(denied.ok); XCTAssertEqual(prompt.calls, 0)
+        var rules = FolderPolicy(); rules.recursive = true
+        try gate.setFolderPolicy(rules, for: path)
+        XCTAssertThrowsError(try gate.addFolder(child))
+        let written = try await request(.write, name)
+        XCTAssertTrue(written.ok)
+        let script = child.appending(path: "main.py")
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+        let replaced = try await request(.write, name)
+        XCTAssertTrue(replaced.ok); XCTAssertTrue(FileManager.default.isExecutableFile(atPath: script.path))
+        let noBrowse = try await request(.browse, "de-learn/src")
+        XCTAssertFalse(noBrowse.ok)
+        gate.configure(Scope(action: .browse, folder: path), .always)
+        let rootListing = try await request(.browse, "")
+        XCTAssertTrue(rootListing.payloadJSON?.contains("de-learn") == true)
+        try "fixture".write(to: child.appending(path: ".env"), atomically: true, encoding: .utf8)
+        try FileManager.default.createSymbolicLink(at: child.appending(path: "link"), withDestinationURL: root)
+        let listed = try await request(.browse, "de-learn/src")
+        let data = Data(try XCTUnwrap(listed.payloadJSON).utf8)
+        XCTAssertEqual(try JSONDecoder().decode([String: [[String: String]]].self, from: data), ["entries": [["type":"file", "name":"main.py"]]])
+        let noRead = try await request(.read, name); XCTAssertFalse(noRead.ok)
+        gate.allowTemporarily(Scope(action: .read, folder: path), minutes: nil)
+        let allowed = try await request(.read, name)
+        let delivery = try XCTUnwrap(allowed.deliveryAllowed); XCTAssertTrue(delivery())
+        let link = try await request(.read, "de-learn/src/link/" + name); XCTAssertFalse(link.ok)
+        rules.exclusions.insert("de-learn/src")
+        try gate.setFolderPolicy(rules, for: path); XCTAssertFalse(delivery())
+        let excluded = try await request(.read, name); XCTAssertFalse(excluded.ok)
+        rules.exclusions.removeAll(); try gate.setFolderPolicy(rules, for: path)
+        prompt.during = { gate.removeFolder(path) }
+        let deleted = try await request(.delete, name)
+        XCTAssertFalse(deleted.ok); XCTAssertTrue(FileManager.default.fileExists(atPath: child.appending(path: "main.py").path))
+        XCTAssertTrue(gate.folderPolicies.isEmpty)
     }
 
     @MainActor func testRevocationInsideFinalFileStep() async throws {
@@ -921,7 +1011,7 @@ final class LinkTests: XCTestCase {
         for action in Capability.allCases {
             var fields = [String: String]()
             switch action {
-            case .read, .write, .delete:
+            case .browse, .read, .write, .delete:
                 fields = ["folder": selected, "name": "sample.txt"]
                 if action == .write { fields["text"] = "sample" }
             case .terminal: fields = ["command": "/usr/bin/uptime"]
